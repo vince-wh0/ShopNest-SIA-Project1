@@ -5,11 +5,14 @@ import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import mimetypes
 from pathlib import Path
 import sqlite3
 import time
 from urllib.parse import urlsplit
 from uuid import uuid4
+
+from domain import extensions as ext
 
 BUYERS = {"fixture-buyer-alex": "alex", "fixture-buyer-sam": "sam"}
 DEFAULT_DB = "shopnest.sqlite3"
@@ -43,7 +46,33 @@ class ShopNest:
         self.clock = clock
         self.hold_seconds = hold_seconds
         with closing(self.connect()) as db:
+            self.migrate_legacy_tables(db)
             db.executescript(SCHEMA)
+
+    @staticmethod
+    def migrate_legacy_tables(db):
+        migrations = {
+            "inventory": [
+                ("seller_id", "TEXT NOT NULL DEFAULT 'seller-kape'"),
+                ("title", "TEXT NOT NULL DEFAULT 'Batangas Barako Roast (250g)'"),
+                ("category", "TEXT NOT NULL DEFAULT 'Pantry'"),
+                ("description", "TEXT NOT NULL DEFAULT 'Single-origin whole bean Liberica roasted in Lipa, Batangas.'"),
+                ("image_url", "TEXT NOT NULL DEFAULT 'https://images.unsplash.com/photo-1559056199-641a0ac8b55e?auto=format&fit=crop&w=900&q=80'"),
+            ],
+            "orders": [
+                ("created_at", "REAL NOT NULL DEFAULT 0"),
+            ],
+            "ledger": [
+                ("settlement_id", "TEXT DEFAULT NULL"),
+            ],
+        }
+        for table, cols in migrations.items():
+            existing = {r["name"] for r in db.execute(f"PRAGMA table_info({table})").fetchall()}
+            if not existing:
+                continue
+            for col_name, col_def in cols:
+                if col_name not in existing:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
@@ -160,10 +189,18 @@ class ShopNest:
             if verified:
                 gross = row["amount"]
                 commission = gross // 10
-                db.execute("INSERT INTO ledger VALUES (?,?,?,?,?)",
-                           (order_id, payment_id, gross, commission, gross-commission))
+                db.execute(
+                    "INSERT INTO ledger (order_id, payment_id, gross, commission, seller_payable) VALUES (?,?,?,?,?)",
+                    (order_id, payment_id, gross, commission, gross - commission),
+                )
                 db.execute("UPDATE orders SET status='CONFIRMED' WHERE id=?", (order_id,))
                 self.queue(db, "PaymentVerified.v1", order_id, f"verified:{order_id}")
+            else:
+                reason = "Hold expired before payment" if row["status"] != "PENDING_PAYMENT" else f"Amount/currency mismatch (got {event['amountCentavos']} {currency}, expected {row['amount']} PHP)"
+                db.execute(
+                    "INSERT OR IGNORE INTO exceptions (id, order_id, payment_id, reason, status, created_at) VALUES (?,?,?,?,'OPEN',?)",
+                    (f"EXC-{str(uuid4())[:8].upper()}", order_id, payment_id, reason, self.clock()),
+                )
             return {"result": result}
 
     def shipment(self, event):
@@ -254,10 +291,43 @@ def http_server(app, secret, port):
                 raise Problem(401, "Fixture bearer token required")
             return buyer
 
+        def actor(self):
+            role = self.headers.get("X-ShopNest-Role", "BUYER").upper()
+            actor_id = self.headers.get("X-ShopNest-Actor", "alex")
+            return role, actor_id
+
         def route(self):
             path = urlsplit(self.path).path
             if self.command == "GET" and path == "/health":
                 return 200, {"status": "ok"}
+            if self.command == "GET" and path == "/v1/catalog":
+                with closing(app.connect()) as db:
+                    return 200, {"items": ext.list_catalog(db)}
+            if self.command == "POST" and path == "/v1/seller/listings":
+                _, actor_id = self.actor()
+                payload = self.read_body(False)
+                try:
+                    with app.transaction() as db:
+                        return 201, {"items": ext.upsert_listing(db, actor_id, payload)}
+                except PermissionError as err:
+                    raise Problem(403, str(err))
+                except ValueError as err:
+                    raise Problem(400, str(err))
+            if self.command == "PATCH" and path.startswith("/v1/seller/listings/"):
+                _, actor_id = self.actor()
+                sku = path.removeprefix("/v1/seller/listings/")
+                payload = self.read_body(False)
+                try:
+                    with app.transaction() as db:
+                        return 200, {"items": ext.upsert_listing(db, actor_id, payload, sku=sku)}
+                except PermissionError as err:
+                    raise Problem(403, str(err))
+                except ValueError as err:
+                    raise Problem(400, str(err))
+            if self.command == "GET" and path == "/v1/orders":
+                role, actor_id = self.actor()
+                with app.transaction() as db:
+                    return 200, {"orders": ext.list_orders_for_role(app, db, role, actor_id)}
             if self.command == "GET" and path == "/v1/demo/catalog":
                 return 200, app.demo_catalog()
             if self.command == "POST" and path == "/v1/demo/actions":
@@ -271,16 +341,97 @@ def http_server(app, secret, port):
                 buyer = self.buyer()
                 payload = self.read_body(False)
                 return app.checkout(buyer, self.headers.get("Idempotency-Key"), payload.get("sku"), payload.get("quantity"))
+            if self.command == "POST" and path.startswith("/v1/orders/") and path.endswith("/dispatch"):
+                order_id = path.removeprefix("/v1/orders/").removesuffix("/dispatch")
+                payload = self.read_body(False)
+                status = payload.get("status", "SHIPPED")
+                seq = payload.get("sequence", 1 if status == "SHIPPED" else 2)
+                return 200, app.shipment({"orderId": order_id, "status": status, "sequence": seq})
             if self.command == "GET" and path.startswith("/v1/orders/"):
                 return 200, app.order(self.buyer(), path.removeprefix("/v1/orders/"))
+            if self.command == "POST" and path == "/v1/payments/simulate-checkout":
+                payload = self.read_body(False)
+                order_id = payload.get("orderId")
+                mode = payload.get("mode", "EXACT")
+                with app.transaction() as db:
+                    row = db.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
+                    if not row:
+                        raise Problem(404, "Order not found")
+                    if mode == "EXPIRE_FIRST":
+                        db.execute("UPDATE inventory SET available=available+? WHERE sku=?", (row["quantity"], row["sku"]))
+                        db.execute("UPDATE orders SET status='EXPIRED' WHERE id=?", (order_id,))
+                    amount = row["amount"] if mode != "WRONG_AMOUNT" else max(100, row["amount"] - 5000)
+                event_payload = {
+                    "eventId": f"evt-{str(uuid4())[:8]}",
+                    "paymentId": f"pay-{str(uuid4())[:8]}",
+                    "orderId": order_id,
+                    "amountCentavos": amount,
+                    "currency": "PHP",
+                }
+                return 200, app.payment(event_payload)
             if self.command == "POST" and path == "/v1/webhooks/paymongo":
                 return 200, app.payment(self.read_body(True))
             if self.command == "POST" and path == "/v1/webhooks/carrier":
                 return 200, app.shipment(self.read_body(True))
+            if self.command == "GET" and path == "/v1/ops/overview":
+                with app.transaction() as db:
+                    return 200, ext.get_ops_overview(app, db)
+            if self.command == "POST" and path.startswith("/v1/ops/exceptions/") and path.endswith("/resolve"):
+                _, actor_id = self.actor()
+                exc_id = path.removeprefix("/v1/ops/exceptions/").removesuffix("/resolve")
+                payload = self.read_body(False)
+                try:
+                    with app.transaction() as db:
+                        return 200, ext.resolve_exception(db, exc_id, actor_id, payload.get("note"))
+                except LookupError as err:
+                    raise Problem(404, str(err))
+            if self.command == "GET" and path == "/v1/finance/ledger":
+                with closing(app.connect()) as db:
+                    return 200, ext.get_finance_ledger(db)
+            if self.command == "POST" and path == "/v1/finance/settlements":
+                _, actor_id = self.actor()
+                payload = self.read_body(False)
+                try:
+                    with app.transaction() as db:
+                        return 201, ext.create_settlement(db, payload.get("sellerId"), actor_id)
+                except ValueError as err:
+                    raise Problem(400, str(err))
+            if self.command == "POST" and path.startswith("/v1/finance/settlements/") and path.endswith("/approve"):
+                _, actor_id = self.actor()
+                stl_id = path.removeprefix("/v1/finance/settlements/").removesuffix("/approve")
+                try:
+                    with app.transaction() as db:
+                        return 200, ext.approve_settlement(db, stl_id, actor_id)
+                except LookupError as err:
+                    raise Problem(404, str(err))
+                except PermissionError as err:
+                    raise Problem(403, str(err))
+                except ValueError as err:
+                    raise Problem(400, str(err))
+            if self.command == "POST" and path == "/v1/fault-lab/broker-toggle":
+                payload = self.read_body(False)
+                app.broker_down = bool(payload.get("down", not getattr(app, "broker_down", False)))
+                if not app.broker_down:
+                    app.drain()
+                return 200, {"brokerDown": app.broker_down}
+            if self.command == "POST" and path == "/v1/fault-lab/drain":
+                processed = app.drain()
+                return 200, {"processed": processed}
             raise Problem(404, "Route not found")
 
         def handle_route(self):
             path = urlsplit(self.path).path
+            dist_root = WEB_ROOT / "dist"
+            if self.command == "GET" and dist_root.exists() and not path.startswith("/v1/") and path != "/health":
+                rel = path.lstrip("/") or "index.html"
+                candidate = (dist_root / rel).resolve()
+                if candidate.is_file() and str(candidate).startswith(str(dist_root.resolve())):
+                    ctype, _ = mimetypes.guess_type(str(candidate))
+                    self.send_body(200, candidate.read_bytes(), ctype or "application/octet-stream")
+                    return
+                if "." not in Path(rel).name:
+                    self.send_body(200, (dist_root / "index.html").read_bytes(), "text/html; charset=utf-8")
+                    return
             if self.command == "GET" and path in WEB_FILES:
                 file, content_type = WEB_FILES[path]
                 self.send_body(200, (WEB_ROOT / file).read_bytes(), content_type)
@@ -291,7 +442,7 @@ def http_server(app, secret, port):
                 status, payload = error.status, {"error": str(error)}
             self.send_json(status, payload)
 
-        do_GET = do_POST = handle_route
+        do_GET = do_POST = do_PATCH = handle_route
 
     return ThreadingHTTPServer(("127.0.0.1", port), Handler)
 
