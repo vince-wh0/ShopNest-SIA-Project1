@@ -1,0 +1,66 @@
+:root {
+  color-scheme: light;
+  font-family: "Segoe UI", Arial, sans-serif;
+  color: #192a21;
+  background: #f5f5ef;
+  --muted: #4f6156;
+  --border: #d9e1d7;
+  --green: #24553c;
+  --soft-green: #edf4ed;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; }
+.container { width: min(1050px, calc(100% - 48px)); margin-inline: auto; }
+.topbar { background: #fff; border-bottom: 1px solid var(--border); }
+.topbar-inner { min-height: 67px; display: flex; justify-content: space-between; align-items: center; gap: 18px; }
+.brand { font-weight: 800; letter-spacing: -.04em; font-size: 1.45rem; }
+.environment, .availability, .order-status {
+  border-radius: 20px; padding: 6px 11px; background: var(--soft-green); color: #254a32;
+  font-size: .82rem; font-weight: 650; white-space: nowrap;
+}
+.intro { padding: 49px 0 30px; }
+h1 { font-size: clamp(2.25rem, 7vw, 3.3rem); line-height: 1; margin: 0 0 13px; letter-spacing: -.065em; }
+.intro p { margin: 0; color: var(--muted); line-height: 1.5; }
+.layout { display: grid; grid-template-columns: 1.1fr .9fr; align-items: start; gap: 23px; padding-bottom: 45px; }
+.card { background: #fff; border: 1px solid var(--border); border-radius: 18px; padding: 26px; }
+.card-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+h2 { font-size: 1.24rem; letter-spacing: -.03em; margin: 0; }
+.product, .total { display: flex; justify-content: space-between; align-items: center; gap: 15px; }
+.product { border-block: 1px solid var(--border); margin-top: 21px; padding: 20px 0; }
+.product-name { font-weight: 700; }
+.metadata, .note, small { font-size: .87rem; color: var(--muted); line-height: 1.45; }
+.metadata { margin-top: 5px; }
+.total { padding: 17px 0 22px; font-weight: 650; }
+.total strong { font-size: 1.3rem; }
+label { margin-bottom: 7px; display: block; font-weight: 650; font-size: .9rem; }
+select, button { border-radius: 9px; min-height: 44px; padding: 9px 13px; font: inherit; }
+select { width: 100%; border: 1px solid #a3b4a7; background: #fff; color: inherit; }
+button { background: var(--green); border: 1px solid var(--green); color: #fff; cursor: pointer; font-weight: 650; }
+button:hover:not(:disabled) { filter: brightness(.93); }
+button:disabled { color: #4c5f53; background: #e8eee9; border-color: #e8eee9; cursor: default; }
+button:focus-visible, select:focus-visible { outline: 3px solid #ae711e; outline-offset: 3px; }
+#reserve, #payment { width: 100%; margin-top: 13px; }
+.note { margin: 14px 0 0; }
+.notice { margin: 14px 0 0; padding: 11px 13px; background: var(--soft-green); border-radius: 8px; line-height: 1.45; }
+.notice.error { background: #fbefea; color: #812a21; }
+.empty { color: var(--muted); border: 1px dashed #b5c3b8; padding: 21px 16px; border-radius: 11px; margin-top: 21px; line-height: 1.5; }
+.order-status { display: inline-block; margin: 19px 0 0; }
+.reference { margin: 13px 0 20px; font-size: .82rem; color: var(--muted); }
+.reference span { display: block; margin-bottom: 4px; }
+.reference code { overflow-wrap: anywhere; }
+.timeline { list-style: none; margin: 0 0 12px 6px; padding: 0; }
+.timeline li { position: relative; margin-left: 5px; border-left: 1px solid var(--border); padding: 0 0 16px 19px; color: var(--muted); }
+.timeline li::before { content: ""; position: absolute; left: -5px; top: 5px; height: 9px; width: 9px; border-radius: 50%; background: #fff; border: 1px solid #879b8e; }
+.timeline li.done { font-weight: 650; color: #1c392a; }
+.timeline li.done::before { background: var(--green); border-color: var(--green); }
+.timeline li:last-child { border-left-color: transparent; padding-bottom: 0; }
+.timeline small { display: block; font-weight: 400; margin-top: 3px; }
+.tracking-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 19px; }
+.secondary { background: #fff; color: var(--green); border-color: #a3b4a7; font-size: .88rem; }
+@media (max-width: 720px) {
+  .container { width: calc(100% - 32px); }
+  .intro { padding-top: 33px; }
+  .layout { grid-template-columns: minmax(0, 1fr); gap: 17px; }
+  .card { padding: 19px; }
+}

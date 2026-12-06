@@ -1,0 +1,25 @@
+ShopNest full-stack local POC test evidence
+Tested source commit: 8b3fe6ab3e4427c568787dcb1b402e8a3775f8cb
+Runtime: Python 3.12.16 with SQLite 3.53.1
+Environment: loopback HTTP, isolated SQLite databases, synthetic providers
+Command: python -m unittest -v
+
+test_local_payment_timing_20_signed_fixtures (test_shopnest.CheckoutIntegrationTests.test_local_payment_timing_20_signed_fixtures) ... ok
+test_tc01_paid_order_and_idempotent_create (test_shopnest.CheckoutIntegrationTests.test_tc01_paid_order_and_idempotent_create) ... ok
+test_tc02_concurrent_last_unit (test_shopnest.CheckoutIntegrationTests.test_tc02_concurrent_last_unit) ... ok
+test_tc03_event_and_payment_replays (test_shopnest.CheckoutIntegrationTests.test_tc03_event_and_payment_replays) ... ok
+test_tc04_signature_and_amount_checks (test_shopnest.CheckoutIntegrationTests.test_tc04_signature_and_amount_checks) ... ok
+test_tc05_late_payment_and_stock_release (test_shopnest.CheckoutIntegrationTests.test_tc05_late_payment_and_stock_release) ... ok
+test_tc06_outbox_survives_simulated_broker_outage_and_restart (test_shopnest.CheckoutIntegrationTests.test_tc06_outbox_survives_simulated_broker_outage_and_restart) ... ok
+test_tc07_notification_retry_preserves_order (test_shopnest.CheckoutIntegrationTests.test_tc07_notification_retry_preserves_order) ... ok
+test_tc08_order_ownership_and_shipment_ordering (test_shopnest.CheckoutIntegrationTests.test_tc08_order_ownership_and_shipment_ordering) ... ok
+test_tc09_centavo_reconciliation (test_shopnest.CheckoutIntegrationTests.test_tc09_centavo_reconciliation) ... ok
+test_web_checkout_and_tracking (test_shopnest.CheckoutIntegrationTests.test_web_checkout_and_tracking) ... ok
+
+----------------------------------------------------------------------
+Ran 11 tests in 0.357s
+
+OK
+
+Local signed-fixture HTTP round-trip to verified response: n=20, p95=4.06 ms
+Frontend JavaScript smoke check passed using a simulated DOM and the live local API.
