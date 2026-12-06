@@ -1,0 +1,95 @@
+asyncapi: 3.0.0
+info:
+  title: ShopNest Domain Events
+  version: 1.0.0
+  description: >
+    Versioned AsyncAPI 3.0 contract for ShopNest transactional outbox events
+    (Section 6.6 & 15.2). Uses at-least-once delivery with consumer deduplication.
+channels:
+  paymentVerified:
+    address: shopnest.payment.verified.v1
+    messages:
+      PaymentVerifiedV1:
+        $ref: "#/components/messages/PaymentVerifiedV1"
+  orderConfirmed:
+    address: shopnest.order.confirmed.v1
+    messages:
+      OrderConfirmedV1:
+        $ref: "#/components/messages/OrderConfirmedV1"
+  shipmentStatusUpdated:
+    address: shopnest.shipment.status.updated.v1
+    messages:
+      ShipmentStatusUpdatedV1:
+        $ref: "#/components/messages/ShipmentStatusUpdatedV1"
+operations:
+  publishPaymentVerified:
+    action: send
+    channel:
+      $ref: "#/channels/paymentVerified"
+  consumePaymentVerified:
+    action: receive
+    channel:
+      $ref: "#/channels/paymentVerified"
+  publishOrderConfirmed:
+    action: send
+    channel:
+      $ref: "#/channels/orderConfirmed"
+  publishShipmentStatusUpdated:
+    action: send
+    channel:
+      $ref: "#/channels/shipmentStatusUpdated"
+components:
+  messages:
+    PaymentVerifiedV1:
+      name: PaymentVerified.v1
+      payload:
+        type: object
+        required: [eventId, eventType, schemaVersion, occurredAt, correlationId, aggregateId, data]
+        properties:
+          eventId: { type: string }
+          eventType: { const: PaymentVerified.v1 }
+          schemaVersion: { const: "1.0" }
+          occurredAt: { type: string, format: date-time }
+          correlationId: { type: string }
+          aggregateId: { type: string }
+          data:
+            type: object
+            required: [orderId, paymentId, amountMinor, currency]
+            properties:
+              orderId: { type: string }
+              paymentId: { type: string }
+              amountMinor: { type: integer }
+              currency: { const: PHP }
+    OrderConfirmedV1:
+      name: OrderConfirmed.v1
+      payload:
+        type: object
+        required: [eventId, eventType, schemaVersion, occurredAt, aggregateId, data]
+        properties:
+          eventId: { type: string }
+          eventType: { const: OrderConfirmed.v1 }
+          schemaVersion: { const: "1.0" }
+          occurredAt: { type: string, format: date-time }
+          aggregateId: { type: string }
+          data:
+            type: object
+            properties:
+              orderId: { type: string }
+              status: { const: CONFIRMED }
+    ShipmentStatusUpdatedV1:
+      name: ShipmentStatusUpdated.v1
+      payload:
+        type: object
+        required: [eventId, eventType, schemaVersion, occurredAt, aggregateId, data]
+        properties:
+          eventId: { type: string }
+          eventType: { const: ShipmentStatusUpdated.v1 }
+          schemaVersion: { const: "1.0" }
+          occurredAt: { type: string, format: date-time }
+          aggregateId: { type: string }
+          data:
+            type: object
+            properties:
+              orderId: { type: string }
+              status: { type: string, enum: [SHIPPED, DELIVERED] }
+              sequence: { type: integer }

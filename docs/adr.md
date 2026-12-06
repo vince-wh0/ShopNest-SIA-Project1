@@ -1,0 +1,10 @@
+# 15.1. Architecture Decision Records (ADRs)
+
+All four target-architecture decisions remain **Proposed** pending pilot approval and provider sandbox verification (Section 9.7), with core integrity and recovery mechanics validated in the local Proof of Concept (`test_shopnest.py`, `TC01–TC09`).
+
+| ID | Status | Decision | Trade-off / Rationale | POC Validation |
+|---|---|---|---|---|
+| **ADR-001** | Proposed | **Four deployable services** (Inventory, Order, Payment, Notifications) | Keeps the boundaries accepted in Deliverable 1. A modular monolith would reduce operational overhead, but separate services isolate provider, stock, and notification failure boundaries. | Domain logic separated into modular boundaries (`shopnest.py` + `domain/extensions.py`) behind a unified API and 4-portal React UI. |
+| **ADR-002** | Proposed | **Service-owned PostgreSQL schemas on one managed cluster** | Dedicated clusters increase isolation and cost. Shared cluster with distinct service roles reduces early operating cost while preserving logical data ownership and per-domain restore procedures. | Modeled locally in SQLite (`schema.sql`) with strict table ownership, foreign-key constraints, and `BEGIN IMMEDIATE` row locking. |
+| **ADR-003** | Proposed | **Orchestrated checkout with transactional outbox events** | A fully choreographed checkout would spread compensation logic across services. Keeping hold expiry and fulfillment release in Order provides a clear recovery point while keeping notifications asynchronous. | Validated by `TC01`, `TC02`, `TC05`, `TC06`, and `TC07` (atomic holds, expired-hold release, broker outage outbox recovery, and notification retries). |
+| **ADR-004** | Proposed | **Hosted checkout and a settlement adapter** | Avoids direct handling of sensitive card/wallet credentials. Starts with sandbox/signed fixtures and a fictional 10% commission / zero-fee ledger policy; merchant onboarding, splits, fees, refunds, and payout timing must be confirmed before go-live. | Validated by `TC03`, `TC04`, `TC09`, and the Finance Ledger dual-approval settlement workflow (`BR-03`, `BR-04`). |
