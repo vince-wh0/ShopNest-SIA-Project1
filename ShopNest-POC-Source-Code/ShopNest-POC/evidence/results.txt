@@ -1,0 +1,42 @@
+Uncommitted verification snapshot on 6fa872ed6f97123dd93c3023a7286764a5c456ad
+Python 3.14.10 SQLite 3.55.0
+Node v26.15.0
+Local fixture environment, seeded test accounts and temporary databases
+test_adjustment_approval_preserves_ledger (__main__.CheckoutIntegrationTests.test_adjustment_approval_preserves_ledger) ... ok
+test_dispute_and_review_are_scoped (__main__.CheckoutIntegrationTests.test_dispute_and_review_are_scoped) ... ok
+test_fault_lab_preserves_notification (__main__.CheckoutIntegrationTests.test_fault_lab_preserves_notification) ... ok
+test_frozen_price_and_dual_approval (__main__.CheckoutIntegrationTests.test_frozen_price_and_dual_approval) ... ok
+test_local_payment_timing_20_signed_fixtures (__main__.CheckoutIntegrationTests.test_local_payment_timing_20_signed_fixtures) ... Local signed-fixture HTTP round-trip to verified response: n=20, p95=3.72 ms
+ok
+test_paid_reservation_cannot_be_expired_by_simulator (__main__.CheckoutIntegrationTests.test_paid_reservation_cannot_be_expired_by_simulator) ... ok
+test_payment_review_and_distinct_attempts (__main__.CheckoutIntegrationTests.test_payment_review_and_distinct_attempts) ... ok
+test_portal_access_and_ownership (__main__.CheckoutIntegrationTests.test_portal_access_and_ownership) ... ok
+test_simulator_does_not_release_stock_twice (__main__.CheckoutIntegrationTests.test_simulator_does_not_release_stock_twice) ... ok
+test_stale_stock_and_currency_mismatch (__main__.CheckoutIntegrationTests.test_stale_stock_and_currency_mismatch) ... ok
+test_tc01_paid_order_and_idempotent_create (__main__.CheckoutIntegrationTests.test_tc01_paid_order_and_idempotent_create) ... ok
+test_tc02_concurrent_last_unit (__main__.CheckoutIntegrationTests.test_tc02_concurrent_last_unit) ... ok
+test_tc03_event_and_payment_replays (__main__.CheckoutIntegrationTests.test_tc03_event_and_payment_replays) ... ok
+test_tc04_signature_and_amount_checks (__main__.CheckoutIntegrationTests.test_tc04_signature_and_amount_checks) ... ok
+test_tc05_late_payment_and_stock_release (__main__.CheckoutIntegrationTests.test_tc05_late_payment_and_stock_release) ... ok
+test_tc06_outbox_survives_simulated_broker_outage_and_restart (__main__.CheckoutIntegrationTests.test_tc06_outbox_survives_simulated_broker_outage_and_restart) ... ok
+test_tc07_notification_retry_preserves_order (__main__.CheckoutIntegrationTests.test_tc07_notification_retry_preserves_order) ... ok
+test_tc08_order_ownership_and_shipment_ordering (__main__.CheckoutIntegrationTests.test_tc08_order_ownership_and_shipment_ordering) ... ok
+test_tc09_centavo_reconciliation (__main__.CheckoutIntegrationTests.test_tc09_centavo_reconciliation) ... ok
+test_web_checkout_and_tracking (__main__.CheckoutIntegrationTests.test_web_checkout_and_tracking) ... ok
+
+----------------------------------------------------------------------
+Ran 20 tests in 0.921s
+
+OK
+PASS PaymentVerified.v1
+PASS OrderConfirmed.v1
+PASS ShipmentStatusUpdated.v1
+PASS checkout and payment fixture
+PASS last-unit race, idempotency, ownership and signature rejection
+ Container shopnest-verify-rabbitmq-1 Stopping 
+ Container shopnest-verify-rabbitmq-1 Stopped 
+ Container shopnest-verify-rabbitmq-1 Starting 
+ Container shopnest-verify-rabbitmq-1 Started 
+PASS stopped RabbitMQ, replay, asynchronous confirmation and sink retry
+PASS delivery, ledger, adjustments, dual approval, expiry and mismatch review
+PASS Compose fixture HTTP round-trip to verified response, n=20, p95=42.27 ms

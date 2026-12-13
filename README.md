@@ -1,44 +1,26 @@
-# ShopNest — Systems Integration and Architecture (INTE 301)
+# ShopNest · INTE 301
 
-ShopNest is an online marketplace Proof of Concept (POC) connecting local Philippine buyers with small retailers. It replaces fragmented manual workflows (Excel stock sheets, manual GCash verification, chat-based tracking, and spreadsheet payouts) with a synchronized, event-driven architecture.
+A Philippine marketplace classroom project. Buyers reserve stock, sellers fulfill verified orders, Operations investigates exceptions, and two Finance officers reconcile and release a simulated payout. All accounts, money movements, carrier events and notifications are fictional.
 
-## Architecture & Portals
+## Run the final project
 
-The application is built on a **zero-dependency Python + SQLite** transactional core (`ShopNest-POC-Source-Code/ShopNest-POC/`) and a **React + TypeScript + Tailwind CSS** frontend (`frontend/`, compiled into `web/dist/`):
+From the repository root, run the Section 9 Compose profile.
 
-- **Buyer Storefront**: Curated local catalog, atomic stock reservation with hold-expiry countdown, interactive PayMongo-style hosted checkout simulator, and unified order timeline.
-- **Seller Hub**: Centralized stock & pricing editor, verified-only fulfillment queue (`BR-02`), and carrier dispatch/delivery progression.
-- **Operations Console & Fault Lab**: Unified order trace, `PAYMENT_REVIEW` exception queue, and live SIA resilience probes (`TC02` last-unit concurrency race, `TC04` invalid webhook signature, `TC06` broker outage & outbox recovery).
-- **Finance Ledger**: Immutable integer-centavo ledger (`BR-04`) and dual-approval seller settlement workflow (`BR-03`).
-
-## Quick Start
-
-```powershell
-cd ShopNest-POC-Source-Code\ShopNest-POC
-$env:SHOPNEST_FIXTURE_SECRET="dev-secret"
-python shopnest.py serve --port 8080
+```sh
+cd ShopNest-POC-Source-Code/ShopNest-POC
+docker compose up --build -d
+docker compose ps
 ```
 
-Open `http://127.0.0.1:8080` in your browser and use the top-right account switcher to move between **Buyer**, **Seller**, **Operations**, and **Finance** roles.
+Open [ShopNest](http://127.0.0.1:8080). The gateway serves the prebuilt React app and routes requests to Inventory, Order and Payment. Notifications consumes events through RabbitMQ. PostgreSQL stores orders and finance records. Run `docker compose down` to stop the stack and retain its named volumes.
 
-## Frontend Development (Optional)
-
-```powershell
-cd ShopNest-POC-Source-Code\ShopNest-POC\frontend
-npm.cmd install
-npm.cmd run build   # Outputs static bundle to ../web/dist/
-npm.cmd run dev     # Starts Vite dev server with /v1 proxy to :8080
-```
-
-## Environment Variables
-
-- `SHOPNEST_FIXTURE_SECRET` — Required HMAC-SHA256 signing secret for local webhook fixture verification.
-
-## Running Tests
+For the Appendix 15.4 classroom demo without Docker, run this from the same directory instead. Use a new database filename for a clean last-unit test. The original checked-in database contains earlier demo transactions.
 
 ```powershell
-cd ShopNest-POC-Source-Code\ShopNest-POC
-python test_shopnest.py
+$env:SHOPNEST_FIXTURE_SECRET="classroom-demo-only"
+python -B shopnest.py serve --db classroom.sqlite3
 ```
 
-Covers `TC01–TC09`, web checkout/tracking, and the 20-request signed-fixture timing probe.
+On macOS or Linux, use `SHOPNEST_FIXTURE_SECRET=classroom-demo-only python3 -B shopnest.py serve --db classroom.sqlite3`. Python 3.10+ and its standard library are sufficient. Both profiles use port 8080 by default.
+
+See the [demonstration and verification guide](ShopNest-POC-Source-Code/ShopNest-POC/README.md) for the account walkthrough, fixture tests, broker outage drill, evidence, and limitations. The [API](contracts/openapi-v1.yaml), [events](contracts/asyncapi-v1.yaml), and [proposed architecture](docs/adr.md) describe the interfaces and design decisions.
