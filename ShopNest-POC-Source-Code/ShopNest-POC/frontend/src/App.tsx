@@ -1,159 +1,108 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Store, Package, Shield, Landmark, Bell } from 'lucide-react';
-import { ACTORS, type Actor, type CatalogItem, type Order } from './types';
-import { apiFetch } from './api';
-import { BuyerStorefront } from './components/BuyerStorefront';
-import { SellerHub } from './components/SellerHub';
-import { OpsConsole } from './components/OpsConsole';
-import { FinanceLedger } from './components/FinanceLedger';
+import { useState } from 'react'
+import { Store, Package, Shield, Landmark, ShoppingBag, ChevronDown } from 'lucide-react'
+import { ACTORS } from './types'
+import { SellerHub } from './components/SellerHub'
+import { OpsConsole } from './components/OpsConsole'
+import { FinanceLedger } from './components/FinanceLedger'
+import { BuyerStorefront } from './components/BuyerStorefront'
+
+const portals = [
+  ['BUYER', 'Shop', Store, BuyerStorefront],
+  ['SELLER', 'Seller', Package, SellerHub],
+  ['OPS', 'Operations', Shield, OpsConsole],
+  ['FINANCE', 'Finance', Landmark, FinanceLedger],
+] as const
+
+function initialActor() {
+  try {
+    const saved = sessionStorage.getItem('account')
+    return ACTORS.find((a) => a.id === saved) ?? ACTORS[0]
+  } catch {
+    return ACTORS[0]
+  }
+}
 
 export function App() {
-  const [actor, setActor] = useState<Actor>(ACTORS[0]);
-  const [catalog, setCatalog] = useState<CatalogItem[]>([]);
-  const [orders, setOrders] = useState<Order[]>([]);
-  const [toast, setToast] = useState<{ msg: string; tone: 'ok' | 'err' } | null>(null);
-
-  const showToast = useCallback((msg: string, tone: 'ok' | 'err' = 'ok') => {
-    setToast({ msg, tone });
-    setTimeout(() => setToast(null), 4500);
-  }, []);
-
-  const refresh = useCallback(async () => {
-    const [catRes, ordRes] = await Promise.all([
-      apiFetch<{ items: CatalogItem[] }>('/v1/catalog', actor),
-      apiFetch<{ orders: Order[] }>('/v1/orders', actor),
-    ]);
-    if (catRes.status === 200) setCatalog(catRes.data.items);
-    if (ordRes.status === 200) setOrders(ordRes.data.orders);
-  }, [actor]);
-
-  useEffect(() => {
-    refresh();
-  }, [refresh]);
-
+  const [actor, setActor] = useState(initialActor)
+  const name = actor.name.split(' (')[0]
+  const initials = name
+    .split(' ')
+    .filter((word) => word !== '&')
+    .slice(0, 2)
+    .map((word) => word[0])
+    .join('')
+  const Portal = portals.find(([role]) => role === actor.role)![3]
+  function change(id: string) {
+    try {
+      sessionStorage.setItem('account', id)
+    } catch {
+      // Storage is optional. React still keeps the selection for this page.
+    }
+    history.replaceState(null, '', '/')
+    setActor(ACTORS.find((a) => a.id === id)!)
+    window.scrollTo(0, 0)
+  }
   return (
-    <div className="min-h-screen bg-[#FAF9F6] text-[#141413]">
-      {/* Top Navigation */}
-      <header className="sticky top-0 z-40 border-b border-[#E7E5E0] bg-[#FAF9F6]/95 backdrop-blur">
-        <div className="mx-auto flex max-w-6xl items-center justify-between px-6 py-4">
-          <div className="flex items-center gap-6">
-            <div className="flex items-center gap-2.5">
-              <span className="inline-block h-2.5 w-2.5 bg-[#C84B31]" />
-              <span className="font-serif text-2xl tracking-tight text-[#141413]">ShopNest</span>
-            </div>
-
-            <nav className="hidden items-center gap-1 sm:flex">
-              <PortalPill
-                active={actor.role === 'BUYER'}
-                icon={<Store className="h-3.5 w-3.5" />}
-                label="Buyer Storefront"
-                onClick={() => setActor(ACTORS.find((a) => a.role === 'BUYER')!)}
-              />
-              <PortalPill
-                active={actor.role === 'SELLER'}
-                icon={<Package className="h-3.5 w-3.5" />}
-                label="Seller Hub"
-                onClick={() => setActor(ACTORS.find((a) => a.role === 'SELLER')!)}
-              />
-              <PortalPill
-                active={actor.role === 'OPS'}
-                icon={<Shield className="h-3.5 w-3.5" />}
-                label="Operations"
-                onClick={() => setActor(ACTORS.find((a) => a.role === 'OPS')!)}
-              />
-              <PortalPill
-                active={actor.role === 'FINANCE'}
-                icon={<Landmark className="h-3.5 w-3.5" />}
-                label="Finance Ledger"
-                onClick={() => setActor(ACTORS.find((a) => a.role === 'FINANCE')!)}
-              />
-            </nav>
+    <>
+      <header className="border-b border-line bg-panel">
+        <div className="shell flex flex-wrap items-center justify-between gap-x-3 py-3">
+          <div className="flex items-center gap-1 font-serif text-[1.7rem] leading-tight sm:gap-2 sm:text-[2.1rem]">
+            <span className="grid size-8 place-items-center rounded-[10px] bg-brand text-on-brand">
+              <ShoppingBag aria-hidden size={20} />
+            </span>
+            ShopNest
           </div>
-
-          <div className="flex items-center gap-3">
-            <label htmlFor="actor-select" className="sr-only">
-              Switch Active Account
-            </label>
+          <nav
+            aria-label="Demo portals"
+            className="order-last flex w-full flex-wrap justify-between gap-1 pt-2 lg:order-none lg:w-auto lg:pt-0"
+          >
+            {portals.map(([role, label, Icon]) => (
+              <button
+                key={role}
+                aria-current={actor.role === role ? 'page' : undefined}
+                onClick={() => {
+                  if (actor.role !== role) change(ACTORS.find((a) => a.role === role)!.id)
+                }}
+                className="nav-link"
+              >
+                <Icon size={17} aria-hidden />
+                {label}
+              </button>
+            ))}
+          </nav>
+          <label className="account">
+            <span className="sr-only">Switch demo account</span>
+            <span className="avatar" aria-hidden>
+              {initials}
+            </span>
+            <span className="truncate" aria-hidden>
+              {name}
+            </span>
+            <ChevronDown aria-hidden size={16} className="shrink-0 text-muted" />
             <select
-              id="actor-select"
               value={actor.id}
-              onChange={(e) => {
-                const next = ACTORS.find((a) => a.id === e.target.value);
-                if (next) setActor(next);
-              }}
-              className="border border-[#E7E5E0] bg-white px-3 py-1.5 text-xs font-medium text-[#141413] focus:border-[#141413] focus:outline-none"
+              onChange={(e) => change(e.target.value)}
+              className="absolute inset-0 size-full opacity-0"
             >
-              {ACTORS.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.name}
-                </option>
+              {portals.map(([role, label]) => (
+                <optgroup key={role} label={label}>
+                  {ACTORS.filter((a) => a.role === role).map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name.split(' (')[0]}
+                    </option>
+                  ))}
+                </optgroup>
               ))}
             </select>
-          </div>
+          </label>
         </div>
       </header>
-
-      {/* Toast Notification */}
-      {toast && (
-        <div className="fixed bottom-5 right-5 z-50 flex max-w-md items-center gap-2.5 border border-[#E7E5E0] bg-[#141413] px-4 py-3 text-sm text-white shadow-lg">
-          <Bell className={`h-4 w-4 shrink-0 ${toast.tone === 'err' ? 'text-[#C84B31]' : 'text-[#15803D]'}`} />
-          <span>{toast.msg}</span>
-        </div>
-      )}
-
-      {/* Main Content */}
-      <main className="mx-auto max-w-6xl px-6 py-10">
-        {actor.role === 'BUYER' && (
-          <BuyerStorefront
-            actor={actor}
-            catalog={catalog}
-            orders={orders}
-            onRefresh={refresh}
-            onToast={showToast}
-          />
-        )}
-        {actor.role === 'SELLER' && (
-          <SellerHub
-            actor={actor}
-            catalog={catalog}
-            orders={orders}
-            onRefresh={refresh}
-            onToast={showToast}
-          />
-        )}
-        {actor.role === 'OPS' && (
-          <OpsConsole actor={actor} onRefresh={refresh} onToast={showToast} />
-        )}
-        {actor.role === 'FINANCE' && <FinanceLedger actor={actor} onToast={showToast} />}
+      <main className="shell py-6 md:py-9">
+        <Portal actor={actor} key={actor.id} />
       </main>
-    </div>
-  );
+      <footer className="shell border-t border-line py-6 text-sm text-muted">
+        ShopNest classroom demo · Fictional accounts, payments and payouts
+      </footer>
+    </>
+  )
 }
-
-function PortalPill({
-  active,
-  icon,
-  label,
-  onClick,
-}: {
-  active: boolean;
-  icon: React.ReactNode;
-  label: string;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      onClick={onClick}
-      className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium transition-colors ${
-        active
-          ? 'bg-[#141413] text-white'
-          : 'text-[#57534E] hover:bg-[#F3F1EC] hover:text-[#141413]'
-      }`}
-    >
-      {icon}
-      {label}
-    </button>
-  );
-}
-
-export default App;

@@ -1,300 +1,445 @@
-import { useEffect, useState } from 'react';
-import { Clock, CheckCircle2, AlertTriangle, PackageCheck, ShieldCheck, ArrowRight, X } from 'lucide-react';
-import { type Actor, type CatalogItem, type Order, formatPhp } from '../types';
-import { apiFetch } from '../api';
+import { useEffect, useRef, useState } from 'react'
+import * as Dialog from '@radix-ui/react-dialog'
+import { ArrowRight, CheckCircle2, Clock, Package, Search, X } from 'lucide-react'
+import { readShop, request, usePortal } from '../api'
+import { ACTORS, formatPhp, type Actor, type Order } from '../types'
+import { Feedback } from './Shared'
 
-interface Props {
-  actor: Actor;
-  catalog: CatalogItem[];
-  orders: Order[];
-  onRefresh: () => void;
-  onToast: (msg: string, tone?: 'ok' | 'err') => void;
+function maker(sellerId: string) {
+  return ACTORS.find((actor) => actor.role === 'SELLER' && actor.id === sellerId)?.name ?? sellerId
 }
 
-export function BuyerStorefront({ actor, catalog, orders, onRefresh, onToast }: Props) {
-  const [activeOrder, setActiveOrder] = useState<Order | null>(null);
-  const [busySku, setBusySku] = useState<string | null>(null);
-  const [now, setNow] = useState(() => Date.now() / 1000);
+function status(order: Order, seconds: number) {
+  if (order.paymentResult === 'PAYMENT_REVIEW')
+    return order.reviewStatus === 'RESOLVED' ? 'Payment review closed' : 'Payment under review'
+  if (order.status === 'CONFIRMED')
+    return order.shipmentStatus === 'DELIVERED'
+      ? 'Delivered'
+      : order.shipmentStatus === 'SHIPPED'
+        ? 'In transit'
+        : 'Payment confirmed'
+  if (order.paymentResult === 'VERIFIED') return 'Payment verified · confirming order'
+  return seconds <= 0 || order.status === 'EXPIRED' ? 'Reservation expired' : 'Awaiting payment'
+}
 
+function Progress({ order }: { order: Order }) {
+  if (order.status === 'EXPIRED' || order.paymentResult === 'PAYMENT_REVIEW') return null
+  const current =
+    order.shipmentStatus === 'DELIVERED'
+      ? 3
+      : order.shipmentStatus === 'SHIPPED'
+        ? 2
+        : order.paymentResult === 'VERIFIED' || order.status === 'CONFIRMED'
+          ? 1
+          : 0
+  return (
+    <ol aria-label="Order progress" className="my-4 flex gap-1 text-xs sm:text-sm">
+      {['Reserved', 'Paid', 'Shipped', 'Delivered'].map((step, i) => (
+        <li
+          key={step}
+          aria-current={i === current ? 'step' : undefined}
+          className={
+            'flex-1 border-t-4 pt-2 ' +
+            (i <= current ? 'border-success text-success' : 'border-line text-muted')
+          }
+        >
+          {step}
+        </li>
+      ))}
+    </ol>
+  )
+}
+
+export function BuyerStorefront({ actor }: { actor: Actor }) {
+  const portal = usePortal(actor, readShop)
+  const { data, pending, run, refresh } = portal
+  const [ordersView, setOrdersView] = useState(false)
+  const [category, setCategory] = useState('All')
+  const [query, setQuery] = useState('')
+  const [now, setNow] = useState(() => Date.now() / 1000)
+  const [checkout, setCheckout] = useState(() => new URLSearchParams(location.search).get('checkout'))
+  const [quantity, setQuantity] = useState<Record<string, number>>({})
+  const keys = useRef(new Map<string, string>())
+  const trigger = useRef<HTMLElement | null>(null)
+  const ordersToggle = useRef<HTMLButtonElement>(null)
+  const orders = data?.orders ?? []
+  const items = data?.items ?? []
+  const shown = items.filter(
+    (item) =>
+      (category === 'All' || item.category === category) &&
+      [item.title, item.description, item.sku, maker(item.sellerId)]
+        .join(' ')
+        .toLowerCase()
+        .includes(query.trim().toLowerCase()),
+  )
+  const active = orders.find((o) => o.orderId === checkout)
+  const remaining = (order: Order) => Math.max(0, Math.ceil(order.expiresAt - now))
+  const payable = (order: Order) =>
+    order.status === 'PENDING_PAYMENT' && !order.paymentResult && remaining(order) > 0
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now() / 1000), 1000);
-    return () => clearInterval(timer);
-  }, []);
+    const timer = setInterval(() => setNow(Date.now() / 1000), 1000)
+    return () => clearInterval(timer)
+  }, [])
+  useEffect(() => {
+    if (!data) return
+    const deadline = Math.min(
+      ...data.orders
+        .filter(
+          (o) => o.status === 'PENDING_PAYMENT' && !o.paymentResult && o.expiresAt > Date.now() / 1000,
+        )
+        .map((o) => o.expiresAt),
+    )
+    if (!Number.isFinite(deadline)) return
+    const timer = setTimeout(refresh, Math.max(0, deadline * 1000 - Date.now() + 100))
+    return () => clearTimeout(timer)
+  }, [data, refresh])
 
-  const handleCheckout = async (item: CatalogItem) => {
-    setBusySku(item.sku);
-    try {
-      const key = `ui-${actor.id}-${item.sku}-${Date.now()}`;
-      const { status, data } = await apiFetch<Order & { error?: string }>('/v1/orders', actor, {
-        method: 'POST',
-        headers: { 'Idempotency-Key': key },
-        body: JSON.stringify({ sku: item.sku, quantity: 1 }),
-      });
-      if (status >= 400) {
-        onToast(data.error || 'Checkout failed', 'err');
-      } else {
-        setActiveOrder({ ...data, productTitle: item.title });
-        onToast(`Stock reserved for ${item.title}. Complete payment before hold expires.`);
-        onRefresh();
-      }
-    } finally {
-      setBusySku(null);
-    }
-  };
-
-  const simulatePayment = async (orderId: string, mode: 'EXACT' | 'WRONG_AMOUNT' | 'EXPIRE_FIRST') => {
-    const { status, data } = await apiFetch<{ result?: string; error?: string }>(
-      '/v1/payments/simulate-checkout',
-      actor,
-      {
-        method: 'POST',
-        body: JSON.stringify({ orderId, mode }),
-      }
-    );
-    if (status >= 400) {
-      onToast(data.error || 'Payment simulation failed', 'err');
-    } else if (data.result === 'VERIFIED') {
-      onToast('Payment verified via PayMongo webhook. Order released to seller!');
-      setActiveOrder(null);
-    } else {
-      onToast('Payment flagged for PAYMENT_REVIEW in Operations Console.', 'err');
-      setActiveOrder(null);
-    }
-    onRefresh();
-  };
+  function open(order: Order) {
+    setNow(Date.now() / 1000)
+    history.replaceState(null, '', order.checkoutUrl)
+    setCheckout(order.orderId)
+  }
+  function close() {
+    history.replaceState(null, '', '/')
+    setCheckout(null)
+  }
+  function reserve(sku: string, count: number) {
+    trigger.current = document.activeElement as HTMLElement
+    const purchase = sku + '-' + count
+    const key = keys.current.get(purchase) ?? crypto.randomUUID()
+    keys.current.set(purchase, key)
+    run('Reserving stock…', async () => {
+      const order = await request<Order>(actor, 'orders', { sku, quantity: count }, 'POST', key)
+      keys.current.delete(purchase)
+      open(order)
+    })
+  }
+  function pay(mode: string) {
+    run('Verifying payment…', async () => {
+      await request(actor, 'payments/simulate-checkout', { orderId: checkout, mode })
+    })
+  }
 
   return (
-    <div className="space-y-16">
-      {/* Editorial Hero */}
-      <section className="border-b border-[#E7E5E0] pb-12 pt-4">
-        <div className="max-w-3xl space-y-4">
-          <p className="text-xs font-medium uppercase tracking-[0.18em] text-[#C84B31]">
-            Direct from Local Makers
-          </p>
-          <h1 className="font-serif text-4xl leading-[1.08] tracking-tight text-[#141413] sm:text-5xl">
-            Small-batch Philippine goods, with verified stock and traceable checkout.
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1>
+            {ordersView ? (
+              'Your orders'
+            ) : (
+              <>
+                The local <em className="text-brand">market</em>
+              </>
+            )}
           </h1>
-          <p className="max-w-2xl text-base leading-relaxed text-[#57534E]">
-            Every item is reserved atomically at checkout, paid through hosted verification, and tracked from the maker’s studio to your door.
-          </p>
+          {!ordersView && (
+            <p className="mt-2 text-muted">
+              Small-batch goods from independent makers across the Philippines.
+            </p>
+          )}
         </div>
-      </section>
-
-      {/* Catalog Grid */}
-      <section className="space-y-6">
-        <div className="flex items-baseline justify-between border-b border-[#E7E5E0] pb-3">
-          <h2 className="font-serif text-2xl text-[#141413]">Curated Marketplace</h2>
-          <span className="text-xs text-[#57534E] tabular-nums">{catalog.length} active listings</span>
-        </div>
-
-        <div className="grid grid-cols-1 gap-8 sm:grid-cols-2 lg:grid-cols-3">
-          {catalog.map((item) => {
-            const soldOut = item.available <= 0;
-            const lastUnit = item.available === 1;
-            return (
-              <article
-                key={item.sku}
-                className="group flex flex-col justify-between border border-[#E7E5E0] bg-white transition-transform duration-200 hover:-translate-y-0.5"
-              >
+        <button
+          ref={ordersToggle}
+          className="btn"
+          onClick={() => {
+            setOrdersView(!ordersView)
+            refresh()
+          }}
+        >
+          <Package size={18} />
+          {ordersView ? (
+            'Continue shopping'
+          ) : (
+            <>
+              My orders <span className="order-count">{orders.length}</span>
+            </>
+          )}
+        </button>
+      </div>
+      {!checkout && <Feedback portal={portal} />}
+      {ordersView ? (
+        <section className="mt-8">
+          {data && !orders.length && <p>Your orders will appear here after you reserve an item.</p>}
+          {orders.map((order) => (
+            <article key={order.orderId} className="border-t border-line py-6">
+              <div className="flex flex-wrap justify-between gap-4">
                 <div>
-                  <div className="aspect-[4/3] w-full overflow-hidden bg-[#F3F1EC]">
-                    <img
-                      src={item.imageUrl}
-                      alt={item.title}
-                      className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
-                    />
-                  </div>
-                  <div className="space-y-2 p-5">
-                    <div className="flex items-center justify-between text-xs text-[#57534E]">
-                      <span className="uppercase tracking-wider">{item.category}</span>
-                      <span className="font-mono">{item.sku}</span>
-                    </div>
-                    <h3 className="text-lg font-semibold text-[#141413]">{item.title}</h3>
-                    <p className="text-sm leading-relaxed text-[#57534E]">{item.description}</p>
-                  </div>
+                  <h2>
+                    {order.productTitle} × {order.quantity}
+                  </h2>
+                  <p className="muted">
+                    Order {order.orderId} · {formatPhp(order.amountCentavos)}
+                  </p>
                 </div>
-
-                <div className="flex items-center justify-between border-t border-[#E7E5E0] px-5 py-4">
-                  <div>
-                    <div className="text-lg font-semibold text-[#141413] tabular-nums">
-                      {formatPhp(item.unitCentavos)}
-                    </div>
-                    <div
-                      className={`text-xs font-medium ${
-                        soldOut ? 'text-[#B91C1C]' : lastUnit ? 'text-[#B45309]' : 'text-[#57534E]'
-                      }`}
-                    >
-                      {soldOut ? 'Out of stock' : lastUnit ? '1 unit left' : `${item.available} in stock`}
-                    </div>
-                  </div>
-                  <button
-                    disabled={soldOut || busySku === item.sku}
-                    onClick={() => handleCheckout(item)}
-                    className="inline-flex items-center gap-2 bg-[#C84B31] px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#A93B24] active:scale-[0.98] disabled:cursor-not-allowed disabled:bg-[#E7E5E0] disabled:text-[#8C877F]"
-                  >
-                    {busySku === item.sku ? 'Reserving…' : soldOut ? 'Sold Out' : 'Buy Now'}
-                    {!soldOut && <ArrowRight className="h-4 w-4" />}
-                  </button>
-                </div>
-              </article>
-            );
-          })}
-        </div>
-      </section>
-
-      {/* Buyer Order Timeline */}
-      <section className="space-y-6">
-        <div className="flex items-baseline justify-between border-b border-[#E7E5E0] pb-3">
-          <h2 className="font-serif text-2xl text-[#141413]">Your Order Timeline</h2>
-          <span className="text-xs text-[#57534E]">Signed in as {actor.name}</span>
-        </div>
-
-        {orders.length === 0 ? (
-          <div className="border border-dashed border-[#E7E5E0] bg-white p-10 text-center text-sm text-[#57534E]">
-            No orders yet. Select any item above to test atomic stock reservation and hosted checkout.
-          </div>
-        ) : (
-          <div className="space-y-4">
-            {orders.map((ord) => {
-              const remaining = Math.max(0, Math.floor(ord.expiresAt - now));
-              return (
-                <div
-                  key={ord.orderId}
-                  className="flex flex-col justify-between gap-4 border border-[#E7E5E0] bg-white p-5 sm:flex-row sm:items-center"
+                <strong>{status(order, remaining(order))}</strong>
+              </div>
+              <Progress order={order} />
+              {order.paymentResult === 'PAYMENT_REVIEW' && (
+                <p className="notice">
+                  Your payment could not be matched. Please contact Operations before paying again.
+                </p>
+              )}
+              {order.paymentId && <p className="muted">Payment reference {order.paymentId}</p>}
+              {!!order.notices && (
+                <p className="muted">
+                  {order.notices} order {order.notices === 1 ? 'notification' : 'notifications'}{' '}
+                  delivered
+                </p>
+              )}
+              {payable(order) && (
+                <button
+                  className="btn primary mt-3"
+                  onClick={(e) => {
+                    trigger.current = e.currentTarget
+                    open(order)
+                  }}
                 >
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap items-center gap-2.5">
-                      <span className="font-mono text-xs text-[#57534E]">{ord.orderId.slice(0, 8)}</span>
-                      <StatusBadge status={ord.status} shipmentStatus={ord.shipmentStatus} />
-                      {ord.status === 'PENDING_PAYMENT' && (
-                        <span className="inline-flex items-center gap-1 text-xs font-medium text-[#B45309] tabular-nums">
-                          <Clock className="h-3.5 w-3.5" /> Hold expires in {remaining}s
-                        </span>
+                  Resume checkout · {remaining(order)}s
+                </button>
+              )}
+              {order.dispute ? (
+                <p className="mt-3">Dispute {order.dispute.toLowerCase()}</p>
+              ) : (
+                <details className="mt-3">
+                  <summary>Report an issue</summary>
+                  <form
+                    className="mt-2 flex flex-wrap gap-2"
+                    onSubmit={(e) => {
+                      e.preventDefault()
+                      const reason = new FormData(e.currentTarget).get('reason')
+                      run('Sending report…', async () => {
+                        await request(actor, 'orders/' + order.orderId + '/disputes', { reason })
+                        return 'Your report was sent to Operations.'
+                      })
+                    }}
+                  >
+                    <input
+                      name="reason"
+                      aria-label="Issue description"
+                      placeholder="What happened?"
+                      required
+                      maxLength={500}
+                      className="grow"
+                    />
+                    <button className="btn" disabled={!!pending}>
+                      Send report
+                    </button>
+                  </form>
+                </details>
+              )}
+            </article>
+          ))}
+        </section>
+      ) : (
+        <>
+          <div className="catalog-tools">
+            <div className="categories" role="group" aria-label="Product category">
+              {['All', ...new Set(items.map((i) => i.category))].map((c) => (
+                <button
+                  key={c}
+                  className="filter"
+                  aria-pressed={category === c}
+                  onClick={() => setCategory(c)}
+                >
+                  {c}
+                </button>
+              ))}
+            </div>
+            <label className="catalog-search relative">
+              <Search
+                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted"
+                size={18}
+              />
+              <input
+                type="search"
+                aria-label="Search products"
+                placeholder="Search products or makers"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                className="w-full pl-10!"
+              />
+            </label>
+          </div>
+          <p className="sr-only" role="status">
+            {data && `${shown.length} products found`}
+          </p>
+          {data && !shown.length && (
+            <p>
+              No products found.{' '}
+              <button
+                className="underline"
+                onClick={() => {
+                  setQuery('')
+                  setCategory('All')
+                }}
+              >
+                Clear filters
+              </button>
+            </p>
+          )}
+          <div className="grid gap-x-6 gap-y-10 sm:grid-cols-2 lg:grid-cols-3">
+            {shown.map((item) => {
+              const count = Math.min(quantity[item.sku] ?? 1, item.available || 1)
+              return (
+                <article key={item.sku} className="flex min-w-0 flex-col">
+                  <img
+                    src={item.imageUrl}
+                    alt={item.title}
+                    className="aspect-[4/3] w-full rounded-2xl bg-well object-cover"
+                  />
+                  <div className="mt-4 flex flex-wrap items-baseline justify-between gap-x-3 text-sm text-muted">
+                    <span>{maker(item.sellerId)}</span>
+                    <span className={item.available === 1 ? 'font-semibold text-brand' : ''}>
+                      {item.available === 0
+                        ? 'Sold out'
+                        : item.available === 1
+                          ? '1 left'
+                          : item.available + ' in stock'}
+                    </span>
+                  </div>
+                  <h2 className="my-1">{item.title}</h2>
+                  <p className="mb-4 grow text-[0.9375rem] leading-normal text-muted">
+                    {item.description}
+                  </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div aria-live="polite">
+                      <strong className="text-lg font-semibold tracking-tight">
+                        {formatPhp(item.unitCentavos * count)}
+                      </strong>
+                      {count > 1 && (
+                        <p className="text-xs text-muted">{formatPhp(item.unitCentavos)} each</p>
                       )}
                     </div>
-                    <div className="text-base font-semibold text-[#141413]">
-                      {ord.productTitle || ord.sku} × {ord.quantity}
-                    </div>
-                    <div className="text-sm text-[#57534E] tabular-nums">
-                      Total: <span className="font-medium text-[#141413]">{formatPhp(ord.amountCentavos)}</span>
-                      {ord.paymentId && (
-                        <span className="ml-3 font-mono text-xs">Ref: {ord.paymentId}</span>
+                    <div className="flex gap-2">
+                      {item.available > 1 && (
+                        <select
+                          className="quantity"
+                          aria-label={'Quantity for ' + item.title}
+                          value={count}
+                          onChange={(e) =>
+                            setQuantity({ ...quantity, [item.sku]: Number(e.target.value) })
+                          }
+                        >
+                          {Array.from({ length: Math.min(100, item.available) }, (_, i) => (
+                            <option key={i}>{i + 1}</option>
+                          ))}
+                        </select>
                       )}
+                      <button
+                        className="btn primary"
+                        disabled={!!pending || !item.available}
+                        onClick={() => reserve(item.sku, count)}
+                      >
+                        {item.available ? 'Buy now' : 'Sold out'}{' '}
+                        {!!item.available && <ArrowRight size={16} />}
+                      </button>
                     </div>
                   </div>
-
-                  {ord.status === 'PENDING_PAYMENT' && (
-                    <button
-                      onClick={() => setActiveOrder(ord)}
-                      className="bg-[#141413] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[#2C2C2A]"
-                    >
-                      Open PayMongo Checkout
-                    </button>
-                  )}
-                </div>
-              );
+                </article>
+              )
             })}
           </div>
-        )}
-      </section>
-
-      {/* Interactive PayMongo Hosted Checkout Modal */}
-      {activeOrder && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
-          <div className="w-full max-w-md border border-[#E7E5E0] bg-white p-6 shadow-xl">
-            <div className="flex items-start justify-between border-b border-[#E7E5E0] pb-4">
-              <div>
-                <p className="text-xs font-medium uppercase tracking-wider text-[#15803D]">
-                  PayMongo Hosted Checkout (Simulator)
-                </p>
-                <h3 className="mt-1 text-lg font-semibold text-[#141413]">
-                  {activeOrder.productTitle || activeOrder.sku}
-                </h3>
-              </div>
-              <button
-                onClick={() => setActiveOrder(null)}
-                className="text-[#57534E] hover:text-[#141413]"
-                aria-label="Close modal"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-
-            <div className="my-5 space-y-2 bg-[#FAF9F6] p-4 text-sm">
-              <div className="flex justify-between">
-                <span className="text-[#57534E]">Order ID</span>
-                <span className="font-mono text-xs text-[#141413]">{activeOrder.orderId.slice(0, 13)}…</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-[#57534E]">Amount Due</span>
-                <span className="font-semibold text-[#141413] tabular-nums">
-                  {formatPhp(activeOrder.amountCentavos)}
-                </span>
-              </div>
-            </div>
-
-            <div className="space-y-2.5">
-              <button
-                onClick={() => simulatePayment(activeOrder.orderId, 'EXACT')}
-                className="flex w-full items-center justify-center gap-2 bg-[#15803D] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#166534]"
-              >
-                <ShieldCheck className="h-4 w-4" />
-                Pay {formatPhp(activeOrder.amountCentavos)} via GCash (Valid Webhook)
-              </button>
-              <button
-                onClick={() => simulatePayment(activeOrder.orderId, 'WRONG_AMOUNT')}
-                className="flex w-full items-center justify-center gap-2 border border-[#E7E5E0] bg-white px-4 py-2 text-xs font-medium text-[#B45309] hover:bg-[#FAF9F6]"
-              >
-                <AlertTriangle className="h-3.5 w-3.5" />
-                Simulate Wrong Amount (Triggers PAYMENT_REVIEW)
-              </button>
-              <button
-                onClick={() => simulatePayment(activeOrder.orderId, 'EXPIRE_FIRST')}
-                className="flex w-full items-center justify-center gap-2 border border-[#E7E5E0] bg-white px-4 py-2 text-xs font-medium text-[#B91C1C] hover:bg-[#FAF9F6]"
-              >
-                <Clock className="h-3.5 w-3.5" />
-                Simulate Expired Hold + Late Payment (TC05)
-              </button>
-            </div>
-          </div>
-        </div>
+        </>
       )}
-    </div>
-  );
-}
-
-function StatusBadge({ status, shipmentStatus }: { status: string; shipmentStatus: string | null }) {
-  if (shipmentStatus === 'DELIVERED') {
-    return (
-      <span className="inline-flex items-center gap-1 bg-[#15803D]/10 px-2.5 py-0.5 text-xs font-medium text-[#15803D]">
-        <PackageCheck className="h-3.5 w-3.5" /> Delivered
-      </span>
-    );
-  }
-  if (shipmentStatus === 'SHIPPED') {
-    return (
-      <span className="inline-flex items-center gap-1 bg-[#15803D]/10 px-2.5 py-0.5 text-xs font-medium text-[#15803D]">
-        In Transit
-      </span>
-    );
-  }
-  if (status === 'CONFIRMED') {
-    return (
-      <span className="inline-flex items-center gap-1 bg-[#15803D]/10 px-2.5 py-0.5 text-xs font-medium text-[#15803D]">
-        <CheckCircle2 className="h-3.5 w-3.5" /> Paid & Confirmed
-      </span>
-    );
-  }
-  if (status === 'EXPIRED') {
-    return (
-      <span className="inline-flex items-center gap-1 bg-[#B91C1C]/10 px-2.5 py-0.5 text-xs font-medium text-[#B91C1C]">
-        Hold Expired
-      </span>
-    );
-  }
-  return (
-    <span className="inline-flex items-center gap-1 bg-[#B45309]/10 px-2.5 py-0.5 text-xs font-medium text-[#B45309]">
-      Pending Payment
-    </span>
-  );
+      <Dialog.Root
+        open={!!checkout}
+        onOpenChange={(value) => {
+          if (!value && !pending) close()
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 bg-black/45" />
+          <Dialog.Content
+            onCloseAutoFocus={(e) => {
+              e.preventDefault()
+              const target = trigger.current
+              if (target?.isConnected && !target.matches(':disabled')) target.focus()
+              else ordersToggle.current?.focus()
+            }}
+            className="dialog"
+          >
+            <Dialog.Close
+              disabled={!!pending}
+              className="absolute right-2 top-2 grid size-11 place-items-center"
+              aria-label="Close checkout"
+            >
+              <X size={19} />
+            </Dialog.Close>
+            <Dialog.Title className="pr-8">
+              {active && !payable(active) ? status(active, remaining(active)) : 'Checkout'}
+            </Dialog.Title>
+            <Dialog.Description className="muted">
+              PayMongo simulator · No real charges
+            </Dialog.Description>
+            <Feedback portal={portal} />
+            {data && !active && !pending && (
+              <p className="my-5">This checkout is unavailable for your account.</p>
+            )}
+            {active && (
+              <>
+                <div className="my-5 border-y border-line py-5">
+                  <p className="font-semibold">
+                    {active.productTitle} × {active.quantity}
+                  </p>
+                  <p className="muted">Order {active.orderId.slice(0, 8)}</p>
+                  <div className="mt-3 flex justify-between">
+                    <span>Total</span>
+                    <strong>{formatPhp(active.amountCentavos)}</strong>
+                  </div>
+                </div>
+                {payable(active) ? (
+                  <>
+                    <p className="mb-4 flex items-center gap-2 text-sm">
+                      <Clock size={16} /> Reserved for {remaining(active)}s
+                    </p>
+                    <button
+                      disabled={!!pending}
+                      className="btn primary w-full"
+                      onClick={() => pay('EXACT')}
+                    >
+                      {pending || 'Pay ' + formatPhp(active.amountCentavos) + ' via GCash'}
+                    </button>
+                    <details className="mt-4">
+                      <summary>Test payment scenarios</summary>
+                      <div className="mt-2 grid gap-2">
+                        <button className="btn" disabled={!!pending} onClick={() => pay('WRONG_AMOUNT')}>
+                          Simulate wrong amount
+                        </button>
+                        <button className="btn" disabled={!!pending} onClick={() => pay('EXPIRE_FIRST')}>
+                          Simulate late payment
+                        </button>
+                      </div>
+                    </details>
+                  </>
+                ) : (
+                  <>
+                    {active.paymentResult === 'VERIFIED' && (
+                      <p className="flex items-center gap-2 text-success">
+                        <CheckCircle2 size={20} /> Payment received
+                      </p>
+                    )}
+                    {active.paymentResult === 'PAYMENT_REVIEW' && (
+                      <p>Operations will review this payment. Please do not pay again.</p>
+                    )}
+                    <Progress order={active} />
+                    <button
+                      className="btn primary mt-4 w-full"
+                      onClick={() => {
+                        close()
+                        setOrdersView(true)
+                        window.scrollTo(0, 0)
+                      }}
+                    >
+                      View my orders
+                    </button>
+                  </>
+                )}
+              </>
+            )}
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+    </>
+  )
 }

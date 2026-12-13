@@ -1,212 +1,263 @@
-import { useEffect, useState } from 'react';
-import { CheckCircle2, Lock, RefreshCw } from 'lucide-react';
-import { type Actor, type LedgerEntry, type Settlement, formatPhp } from '../types';
-import { apiFetch } from '../api';
+import { request, usePortal } from '../api'
+import { formatPhp, type Actor, type Settlement, type LedgerEntry } from '../types'
+import { Feedback, Refresh } from './Shared'
 
-interface Props {
-  actor: Actor;
-  onToast: (msg: string, tone?: 'ok' | 'err') => void;
+interface Adjustment {
+  id: string
+  order_id: string
+  delta_centavos: number
+  reference: string
+  reason: string
+  requested_by: string
+  approved_by: string | null
+  created_at: number
 }
 
-export function FinanceLedger({ actor, onToast }: Props) {
-  const [entries, setEntries] = useState<LedgerEntry[]>([]);
-  const [settlements, setSettlements] = useState<Settlement[]>([]);
-
-  const load = async () => {
-    const res = await apiFetch<{ entries: LedgerEntry[]; settlements: Settlement[] }>(
-      '/v1/finance/ledger',
-      actor
-    );
-    if (res.status === 200) {
-      setEntries(res.data.entries);
-      setSettlements(res.data.settlements);
-    }
-  };
-
-  useEffect(() => {
-    load();
-  }, [actor.id]);
-
-  const createSettlement = async (sellerId: string) => {
-    const res = await apiFetch<{ error?: string }>('/v1/finance/settlements', actor, {
-      method: 'POST',
-      body: JSON.stringify({ sellerId }),
-    });
-    if (res.status >= 400) {
-      onToast(res.data.error || 'Could not create settlement', 'err');
-    } else {
-      onToast(`Settlement batch created for ${sellerId}. Switch to another Finance user to approve (BR-03).`);
-      load();
-    }
-  };
-
-  const approveSettlement = async (id: string) => {
-    const res = await apiFetch<{ error?: string }>(`/v1/finance/settlements/${id}/approve`, actor, {
-      method: 'POST',
-      body: JSON.stringify({}),
-    });
-    if (res.status >= 400) {
-      onToast(res.data.error || 'Approval blocked', 'err');
-    } else {
-      onToast(`Settlement ${id} approved & disbursed!`);
-      load();
-    }
-  };
-
-  const unsettledSellers = Array.from(
-    new Set(entries.filter((e) => !e.settlement_id).map((e) => e.seller_id))
-  );
+function readFinance(actor: Actor) {
+  return request<{ entries: LedgerEntry[]; settlements: Settlement[]; adjustments?: Adjustment[] }>(
+    actor,
+    'finance/ledger',
+  )
+}
+export function FinanceLedger({ actor }: { actor: Actor }) {
+  const portal = usePortal(actor, readFinance)
+  const { data, pending, run } = portal
+  const entries = data?.entries ?? []
+  const batches = data?.settlements ?? []
+  const adjustments = data?.adjustments
+  const balances = new Map<string, number>()
+  entries
+    .filter((e) => !e.settlement_id)
+    .forEach((e) => balances.set(e.seller_id, (balances.get(e.seller_id) ?? 0) + e.seller_payable))
+  const total = (key: 'gross' | 'commission' | 'seller_payable') =>
+    entries.reduce((sum, e) => sum + e[key], 0)
 
   return (
-    <div className="space-y-12">
-      <div className="flex flex-col justify-between gap-4 border-b border-[#E7E5E0] pb-6 sm:flex-row sm:items-end">
-        <div>
-          <p className="text-xs font-medium uppercase tracking-[0.16em] text-[#57534E]">Finance Ledger</p>
-          <h1 className="mt-1 font-serif text-3xl text-[#141413]">Centavo Ledger & Dual-Approval Settlements</h1>
-        </div>
-        <div className="flex items-center gap-3">
-          {unsettledSellers.map((sellerId) => (
-            <button
-              key={sellerId}
-              onClick={() => createSettlement(sellerId)}
-              className="bg-[#C84B31] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#A93B24]"
-            >
-              Batch Payout: {sellerId}
-            </button>
-          ))}
-          <button
-            onClick={load}
-            className="inline-flex items-center gap-2 border border-[#E7E5E0] bg-white px-3.5 py-2 text-xs font-medium text-[#141413] hover:bg-[#F3F1EC]"
-          >
-            <RefreshCw className="h-3.5 w-3.5" /> Refresh
-          </button>
-        </div>
+    <>
+      <div className="heading">
+        <h1>Finance ledger</h1>
+        <Refresh onClick={portal.refresh} />
       </div>
-
-      {/* Settlements Dual-Approval */}
-      <section className="space-y-4">
-        <div className="flex items-baseline justify-between">
-          <h2 className="text-base font-semibold text-[#141413]">Seller Settlements</h2>
-          <span className="text-xs text-[#57534E]">
-            BR-03: Requester cannot self-approve. Switch between Elena (fin-1) & Rafael (fin-2).
-          </span>
-        </div>
-        {settlements.length === 0 ? (
-          <div className="border border-dashed border-[#E7E5E0] bg-white p-6 text-center text-sm text-[#57534E]">
-            No settlement batches yet. Complete a Buyer order, then click "Batch Payout" above.
+      <Feedback portal={portal} />
+      <section className="block-section">
+        <h2>Seller payouts</h2>
+        <p>
+          One officer requests the payout. A different officer approves it. All disbursements are
+          simulated.
+        </p>
+        {[...balances].map(([sellerId, amount]) => (
+          <div className="heading border-t border-line py-3" key={sellerId}>
+            <p>
+              {sellerId} · <strong>{formatPhp(amount)}</strong>
+            </p>
+            <button
+              className="btn primary"
+              disabled={!!pending}
+              onClick={() =>
+                run('Creating batch…', async () => {
+                  const batch = await request<Settlement>(actor, 'finance/settlements', { sellerId })
+                  return batch.id + ' awaits a second Finance officer.'
+                })
+              }
+            >
+              Request payout
+            </button>
           </div>
-        ) : (
-          <div className="overflow-x-auto border border-[#E7E5E0] bg-white">
-            <table className="w-full text-left text-sm">
-              <thead className="border-b border-[#E7E5E0] bg-[#F3F1EC] text-xs font-medium uppercase tracking-wider text-[#57534E]">
+        ))}
+        {batches.length > 0 && (
+          <div className="table-wrap">
+            <table>
+              <thead>
                 <tr>
-                  <th className="px-4 py-3">Settlement ID</th>
-                  <th className="px-4 py-3">Seller</th>
-                  <th className="px-4 py-3">Total Payable</th>
-                  <th className="px-4 py-3">Requested By</th>
-                  <th className="px-4 py-3">Approved By</th>
-                  <th className="px-4 py-3">Status</th>
-                  <th className="px-4 py-3 text-right">Action</th>
+                  <th>Batch</th>
+                  <th>Seller</th>
+                  <th>Payable</th>
+                  <th>Requester</th>
+                  <th>Approver</th>
+                  <th>Release</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#E7E5E0]">
-                {settlements.map((stl) => {
-                  const isSameUser = stl.requested_by === actor.id;
-                  return (
-                    <tr key={stl.id}>
-                      <td className="px-4 py-3 font-mono text-xs">{stl.id}</td>
-                      <td className="px-4 py-3 font-medium">{stl.seller_id}</td>
-                      <td className="px-4 py-3 font-semibold text-[#15803D] tabular-nums">
-                        {formatPhp(stl.total_centavos)}
-                      </td>
-                      <td className="px-4 py-3 font-mono text-xs text-[#57534E]">{stl.requested_by}</td>
-                      <td className="px-4 py-3 font-mono text-xs text-[#57534E]">
-                        {stl.approved_by || '—'}
-                      </td>
-                      <td className="px-4 py-3">
-                        <span
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 text-xs font-medium ${
-                            stl.status === 'DISBURSED'
-                              ? 'bg-[#15803D]/10 text-[#15803D]'
-                              : 'bg-[#B45309]/10 text-[#B45309]'
-                          }`}
+              <tbody>
+                {batches.map((b) => (
+                  <tr key={b.id}>
+                    <td>{b.id}</td>
+                    <td>{b.seller_id}</td>
+                    <td>{formatPhp(b.total_centavos)}</td>
+                    <td>{b.requested_by}</td>
+                    <td>{b.approved_by || 'Pending'}</td>
+                    <td>
+                      {b.status === 'DISBURSED' ? (
+                        <>
+                          Disbursed<p className="muted">{b.provider_ref}</p>
+                        </>
+                      ) : b.requested_by === actor.id ? (
+                        'Awaiting another officer'
+                      ) : (
+                        <button
+                          disabled={!!pending}
+                          className="btn primary"
+                          onClick={() =>
+                            run('Approving payout…', async () => {
+                              const receipt = await request<{ providerRef: string }>(
+                                actor,
+                                'finance/settlements/' + b.id + '/approve',
+                                {},
+                              )
+                              return (
+                                'Disbursed ' + formatPhp(b.total_centavos) + ' · ' + receipt.providerRef
+                              )
+                            })
+                          }
                         >
-                          {stl.status === 'DISBURSED' && <CheckCircle2 className="h-3 w-3" />}
-                          {stl.status}
-                        </span>
-                      </td>
-                      <td className="px-4 py-3 text-right">
-                        {stl.status === 'PENDING_APPROVAL' && (
-                          <button
-                            onClick={() => approveSettlement(stl.id)}
-                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white ${
-                              isSameUser
-                                ? 'bg-[#8C877F] hover:bg-[#57534E]'
-                                : 'bg-[#15803D] hover:bg-[#166534]'
-                            }`}
-                          >
-                            {isSameUser && <Lock className="h-3 w-3" />}
-                            Approve & Disburse
-                          </button>
-                        )}
-                        {stl.provider_ref && (
-                          <span className="font-mono text-xs text-[#57534E]">{stl.provider_ref}</span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
+                          Approve and disburse
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>
         )}
+        {data && !entries.length && (
+          <p className="muted">Verified payments will create seller balances here.</p>
+        )}
       </section>
-
-      {/* Auditable Centavo Ledger */}
-      <section className="space-y-4">
-        <div className="flex items-baseline justify-between">
-          <h2 className="text-base font-semibold text-[#141413]">Immutable Centavo Ledger (BR-04)</h2>
-          <span className="text-xs text-[#57534E]">10% platform commission · zero provider fees</span>
-        </div>
-        <div className="overflow-x-auto border border-[#E7E5E0] bg-white">
-          <table className="w-full text-left text-sm">
-            <thead className="border-b border-[#E7E5E0] bg-[#F3F1EC] text-xs font-medium uppercase tracking-wider text-[#57534E]">
+      <section className="block-section">
+        <h2>Commission corrections</h2>
+        {data && !adjustments ? (
+          <p role="status">Restart the ShopNest server to enable commission corrections.</p>
+        ) : (
+          <p>
+            Adjust the split before batching. The gross payment stays fixed. Another Finance officer must
+            approve each change.
+          </p>
+        )}
+        {adjustments && entries.some((e) => !e.settlement_id) && (
+          <details>
+            <summary>Request a correction</summary>
+            <form
+              className="mt-2 grid gap-3 sm:grid-cols-2"
+              onSubmit={(e) => {
+                e.preventDefault()
+                const form = e.currentTarget
+                const fields = new FormData(form)
+                run('Saving request…', async () => {
+                  await request(actor, 'finance/adjustments', {
+                    orderId: fields.get('order'),
+                    deltaCentavos: Math.round(Number(fields.get('delta')) * 100),
+                    reason: fields.get('reason'),
+                    reference: fields.get('reference'),
+                  })
+                  form.reset()
+                  return 'Correction recorded for independent approval.'
+                })
+              }}
+            >
+              <label className="grid gap-1">
+                Order
+                <select name="order" required>
+                  {entries
+                    .filter((e) => !e.settlement_id)
+                    .map((e) => (
+                      <option key={e.order_id} value={e.order_id}>
+                        {e.order_id.slice(0, 8)} · {e.seller_id} · {formatPhp(e.seller_payable)}
+                      </option>
+                    ))}
+                </select>
+              </label>
+              <label className="grid gap-1">
+                Change to seller share (±₱)
+                <input name="delta" type="number" step="0.01" required />
+              </label>
+              <label className="grid gap-1">
+                Reason
+                <input name="reason" required maxLength={500} />
+              </label>
+              <label className="grid gap-1">
+                Unique reference
+                <input name="reference" required maxLength={128} />
+              </label>
+              <button className="btn dark justify-self-start" disabled={!!pending}>
+                Submit for approval
+              </button>
+            </form>
+          </details>
+        )}
+        {adjustments?.map((a) => (
+          <div key={a.id} className="heading border-t border-line py-3">
+            <div className="min-w-0">
+              <strong>
+                {a.reference} · {formatPhp(a.delta_centavos)}
+              </strong>
+              <p>{a.reason}</p>
+              <p className="muted">
+                {a.order_id} · Requested by {a.requested_by} ·{' '}
+                {new Date(a.created_at * 1000).toLocaleString()}
+              </p>
+            </div>
+            {a.approved_by ? (
+              <p>Approved by {a.approved_by}</p>
+            ) : actor.id === a.requested_by ? (
+              <p>Awaiting another officer</p>
+            ) : (
+              <button
+                className="btn dark"
+                disabled={!!pending}
+                onClick={() =>
+                  run('Approving correction…', async () => {
+                    await request(actor, 'finance/adjustments/' + a.id + '/approve', {})
+                    return 'Correction applied to the seller balance.'
+                  })
+                }
+              >
+                Approve correction
+              </button>
+            )}
+          </div>
+        ))}
+      </section>
+      <section className="block-section">
+        <h2>Payment reconciliation</h2>
+        <p>10% base commission · Approved corrections included · No provider fees</p>
+        <div className="table-wrap">
+          <table>
+            <thead>
               <tr>
-                <th className="px-4 py-3">Order ID</th>
-                <th className="px-4 py-3">Payment ID</th>
-                <th className="px-4 py-3">Seller</th>
-                <th className="px-4 py-3 text-right">Gross</th>
-                <th className="px-4 py-3 text-right">Commission (10%)</th>
-                <th className="px-4 py-3 text-right">Seller Payable</th>
+                <th>Order / payment</th>
+                <th>Seller</th>
+                <th>Batch</th>
+                <th>Gross</th>
+                <th>Commission</th>
+                <th>Seller share</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#E7E5E0]">
-              {entries.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="px-4 py-8 text-center text-sm text-[#57534E]">
-                    No verified payment ledger entries yet.
+            <tbody>
+              {entries.map((e) => (
+                <tr key={e.order_id}>
+                  <td>
+                    {e.order_id}
+                    <p className="muted">{e.payment_id}</p>
                   </td>
+                  <td>{e.seller_id}</td>
+                  <td>{e.settlement_id || 'Unbatched'}</td>
+                  <td>{formatPhp(e.gross)}</td>
+                  <td>{formatPhp(e.commission)}</td>
+                  <td>{formatPhp(e.seller_payable)}</td>
                 </tr>
-              ) : (
-                entries.map((e) => (
-                  <tr key={e.order_id}>
-                    <td className="px-4 py-3 font-mono text-xs">{e.order_id.slice(0, 8)}</td>
-                    <td className="px-4 py-3 font-mono text-xs text-[#57534E]">{e.payment_id}</td>
-                    <td className="px-4 py-3 text-[#57534E]">{e.seller_id}</td>
-                    <td className="px-4 py-3 text-right tabular-nums">{formatPhp(e.gross)}</td>
-                    <td className="px-4 py-3 text-right text-[#57534E] tabular-nums">
-                      {formatPhp(e.commission)}
-                    </td>
-                    <td className="px-4 py-3 text-right font-semibold text-[#15803D] tabular-nums">
-                      {formatPhp(e.seller_payable)}
-                    </td>
-                  </tr>
-                ))
-              )}
+              ))}
             </tbody>
+            <tfoot>
+              <tr>
+                <th colSpan={3}>Total</th>
+                <td>{formatPhp(total('gross'))}</td>
+                <td>{formatPhp(total('commission'))}</td>
+                <td>{formatPhp(total('seller_payable'))}</td>
+              </tr>
+            </tfoot>
           </table>
         </div>
       </section>
-    </div>
-  );
+    </>
+  )
 }
