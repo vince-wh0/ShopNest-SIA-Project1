@@ -1,0 +1,5 @@
+*
+!shopnest.py
+!schema.sql
+!domain/
+domain/__pycache__
