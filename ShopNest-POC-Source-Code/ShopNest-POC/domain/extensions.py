@@ -1,6 +1,5 @@
 """Domain extensions for ShopNest 4-portal UI & Architecture Fault Lab."""
-import json
-import sqlite3
+import re
 import time
 from uuid import uuid4
 
@@ -14,9 +13,14 @@ DEMO_ITEMS = [
 ]
 
 
+def product_image(row):
+    if row["sku"] in {"SN-001", *(item[0] for item in DEMO_ITEMS)}:
+        return f"/products/{row['sku']}.jpg"
+    return row["image_url"]
+
+
 def list_catalog(db):
-    count = db.execute("SELECT COUNT(*) FROM inventory").fetchone()[0]
-    if count <= 1:
+    if not db.execute("SELECT 1 FROM inventory WHERE sku='SN-002'").fetchone():
         db.executemany(
             "INSERT OR IGNORE INTO inventory (sku, seller_id, title, category, description, image_url, unit_centavos, available) VALUES (?,?,?,?,?,?,?,?)",
             DEMO_ITEMS,
@@ -32,7 +36,7 @@ def list_catalog(db):
             "title": r["title"],
             "category": r["category"],
             "description": r["description"],
-            "imageUrl": r["image_url"],
+            "imageUrl": product_image(r),
             "unitCentavos": r["unit_centavos"],
             "available": r["available"],
         }
@@ -42,10 +46,20 @@ def list_catalog(db):
 
 def upsert_listing(db, seller_id, payload, sku=None):
     target_sku = sku or payload.get("sku")
-    if not target_sku:
+    if not isinstance(target_sku, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", target_sku):
         raise ValueError("SKU is required")
     existing = db.execute("SELECT * FROM inventory WHERE sku=?", (target_sku,)).fetchone()
+    if sku and not existing:
+        raise LookupError("Listing not found")
+    for field in ("unitCentavos", "available"):
+        if field in payload and (type(payload[field]) is not int or payload[field] > 1000000000):
+            raise ValueError("Supply whole-number stock and centavos up to 1 billion")
+    for field in ("title", "description", "category", "imageUrl"):
+        if field in payload and (not isinstance(payload[field], str) or not payload[field].strip()):
+            raise ValueError(f"Invalid {field}")
     if existing:
+        if payload.get("expectedAvailable", existing["available"]) != existing["available"]:
+            raise ValueError("Stock has changed. Refresh the listing before saving.")
         if existing["seller_id"] != seller_id:
             raise PermissionError("Sellers can only update their own listings")
         title = payload.get("title", existing["title"])
@@ -79,44 +93,64 @@ def upsert_listing(db, seller_id, payload, sku=None):
     return list_catalog(db)
 
 
-def list_orders_for_role(app, db, role, actor_id):
+def list_orders_for_role(app, db, role, actor_id, order_id=None):
     app.release_expired(db)
     base_sql = """
         SELECT o.*, i.title AS product_title, i.seller_id, i.image_url,
                l.gross, l.commission, l.seller_payable, l.settlement_id,
-               pe.payment_id, pe.result AS payment_result
+               pe.payment_id, pe.result AS payment_result, s.status AS payout_status,
+               s.provider_ref, e.status AS review_status, e.resolution_note,
+               (SELECT count(*) FROM notifications n WHERE n.order_id=o.id) AS notices,
+               (SELECT status FROM exceptions WHERE order_id=o.id AND payment_id='DISPUTE'
+                  ORDER BY created_at DESC LIMIT 1) AS dispute
         FROM orders o
         JOIN inventory i ON i.sku = o.sku
-        LEFT JOIN ledger l ON l.order_id = o.id
-        LEFT JOIN payment_events pe ON pe.order_id = o.id
+        LEFT JOIN balances l ON l.order_id = o.id
+        LEFT JOIN settlements s ON s.id=l.settlement_id
+        LEFT JOIN payment_events pe ON pe.payment_id=COALESCE(l.payment_id,
+            (SELECT payment_id FROM exceptions WHERE order_id=o.id AND payment_id!='DISPUTE'
+             ORDER BY created_at DESC, id DESC LIMIT 1))
+        LEFT JOIN exceptions e ON e.order_id=o.id AND e.payment_id=pe.payment_id
+        WHERE 1=1
     """
-    if role == "BUYER":
-        rows = db.execute(base_sql + " WHERE o.buyer=? ORDER BY o.expires_at DESC", (actor_id,)).fetchall()
-    elif role == "SELLER":
-        rows = db.execute(base_sql + " WHERE i.seller_id=? ORDER BY o.expires_at DESC", (actor_id,)).fetchall()
-    else:
-        rows = db.execute(base_sql + " ORDER BY o.expires_at DESC").fetchall()
+    params = []
+    if role in ("BUYER", "SELLER"):
+        base_sql += " AND o.buyer=?" if role == "BUYER" else " AND i.seller_id=?"
+        params.append(actor_id)
+    elif role not in ("OPS", "FINANCE"):
+        raise PermissionError("Unknown role")
+    if order_id:
+        base_sql += " AND o.id=?"
+        params.append(order_id)
+    rows = db.execute(base_sql + " ORDER BY o.created_at DESC, o.expires_at DESC", params).fetchall()
 
     result = []
     for r in rows:
         item = app.order_view(r)
         item.update({
             "buyer": r["buyer"],
+            "payoutStatus": r["payout_status"],
+            "providerRef": r["provider_ref"],
+            "reviewStatus": r["review_status"],
+            "dispute": r["dispute"],
+            "notices": r["notices"],
             "sellerId": r["seller_id"],
             "productTitle": r["product_title"],
-            "imageUrl": r["image_url"],
+            "imageUrl": product_image(r),
             "paymentId": r["payment_id"],
             "paymentResult": r["payment_result"],
             "commissionCentavos": r["commission"],
             "sellerPayableCentavos": r["seller_payable"],
             "settlementId": r["settlement_id"],
         })
+        if role == "BUYER":
+            for field in ("commissionCentavos", "sellerPayableCentavos", "settlementId", "payoutStatus", "providerRef"):
+                item.pop(field)
         result.append(item)
     return result
 
 
 def get_ops_overview(app, db):
-    app.release_expired(db)
     orders = list_orders_for_role(app, db, "OPS", "ops-1")
     exceptions = [
         dict(r)
@@ -128,15 +162,16 @@ def get_ops_overview(app, db):
     ]
     notifications = [
         dict(r)
-        for r in db.execute("SELECT * FROM notifications ORDER BY rowid DESC LIMIT 30").fetchall()
+        for r in db.execute("SELECT n.* FROM notifications n JOIN outbox o ON n.event_key=o.event_key ORDER BY o.id DESC LIMIT 30").fetchall()
     ]
+    lab = db.execute("SELECT * FROM lab").fetchone()
     return {
         "orders": orders,
         "exceptions": exceptions,
         "outbox": outbox,
         "notifications": notifications,
-        "brokerDown": getattr(app, "broker_down", False),
-        "sinkFailing": getattr(app, "sink_failing", False),
+        "brokerDown": bool(lab["broker_down"]),
+        "sinkFailing": bool(lab["sink_failing"]),
     }
 
 
@@ -144,6 +179,10 @@ def resolve_exception(db, exc_id, actor_id, note):
     row = db.execute("SELECT * FROM exceptions WHERE id=?", (exc_id,)).fetchone()
     if not row:
         raise LookupError("Exception not found")
+    if row["status"] != "OPEN":
+        raise ValueError("Already reviewed")
+    if not isinstance(note, str) or not note.strip() or len(note)>500:
+        raise ValueError("Enter a resolution of up to 500 characters")
     db.execute(
         "UPDATE exceptions SET status='RESOLVED', resolved_by=?, resolution_note=? WHERE id=?",
         (actor_id, note or "Reviewed by Operations", exc_id),
@@ -156,7 +195,7 @@ def get_finance_ledger(db):
         dict(r)
         for r in db.execute(
             """SELECT l.*, o.sku, o.buyer, i.seller_id, i.title AS product_title
-               FROM ledger l
+               FROM balances l
                JOIN orders o ON o.id = l.order_id
                JOIN inventory i ON i.sku = o.sku
                ORDER BY l.order_id DESC"""
@@ -166,13 +205,14 @@ def get_finance_ledger(db):
         dict(r)
         for r in db.execute("SELECT * FROM settlements ORDER BY created_at DESC").fetchall()
     ]
-    return {"entries": entries, "settlements": settlements}
+    corrections = [dict(r) for r in db.execute("SELECT * FROM adjustments ORDER BY created_at DESC").fetchall()]
+    return {"entries": entries, "settlements": settlements, "adjustments": corrections}
 
 
 def create_settlement(db, seller_id, requested_by):
     rows = db.execute(
         """SELECT l.order_id, l.seller_payable
-           FROM ledger l
+           FROM balances l
            JOIN orders o ON o.id = l.order_id
            JOIN inventory i ON i.sku = o.sku
            WHERE i.seller_id=? AND l.settlement_id IS NULL""",
@@ -180,6 +220,10 @@ def create_settlement(db, seller_id, requested_by):
     ).fetchall()
     if not rows:
         raise ValueError("No unsettled ledger entries for this seller")
+    if db.execute("""SELECT 1 FROM adjustments a JOIN orders o ON a.order_id=o.id
+                     JOIN inventory i ON o.sku=i.sku WHERE i.seller_id=? AND a.approved_by IS NULL""",
+                  (seller_id,)).fetchone():
+        raise ValueError("Approve pending corrections before requesting a payout")
     total = sum(r["seller_payable"] for r in rows)
     settlement_id = f"STL-{str(uuid4())[:8].upper()}"
     db.execute(
@@ -198,6 +242,8 @@ def approve_settlement(db, settlement_id, approver_id):
         raise LookupError("Settlement not found")
     if row["requested_by"] == approver_id:
         raise PermissionError("BR-03 Dual-Approval Violation: A different Finance user must approve this settlement")
+    if row["status"] == "DISBURSED" and row["approved_by"] == approver_id:
+        return {"id": settlement_id, "status": "DISBURSED", "approvedBy": approver_id, "providerRef": row["provider_ref"]}
     if row["status"] != "PENDING_APPROVAL":
         raise ValueError("Settlement is already approved or disbursed")
     provider_ref = f"PM-PAYOUT-{str(uuid4())[:8].upper()}"
@@ -206,3 +252,40 @@ def approve_settlement(db, settlement_id, approver_id):
         (approver_id, provider_ref, settlement_id),
     )
     return {"id": settlement_id, "status": "DISBURSED", "approvedBy": approver_id, "providerRef": provider_ref}
+
+
+def request_adjustment(db, actor, payload):
+    order, reason, reference = (payload.get(k) for k in ("orderId", "reason", "reference"))
+    delta = payload.get("deltaCentavos")
+    if any(not isinstance(v, str) or not v.strip() or len(v) > 500 for v in (order, reason, reference)):
+        raise ValueError("Supply the order, reason and correction reference")
+    if type(delta) is not int or not delta:
+        raise ValueError("Enter a nonzero correction in centavos")
+    reason, reference = reason.strip(), reference.strip()
+    existing = db.execute("SELECT * FROM adjustments WHERE reference=?", (reference,)).fetchone()
+    if existing:
+        if (existing["requested_by"], existing["order_id"], existing["delta_centavos"], existing["reason"]) != (
+            actor, order, delta, reason
+        ):
+            raise ValueError("Correction reference already used")
+        return dict(existing)
+    entry = db.execute("SELECT * FROM balances WHERE order_id=? AND settlement_id IS NULL", (order,)).fetchone()
+    if not entry or not -entry["seller_payable"] < delta <= entry["commission"]:
+        raise ValueError("Select an unbatched order and keep seller share positive and commission nonnegative")
+    if db.execute("SELECT 1 FROM adjustments WHERE order_id=? AND approved_by IS NULL", (order,)).fetchone():
+        raise ValueError("This order already has a pending adjustment")
+    key = f"ADJ-{uuid4()}"
+    db.execute("""INSERT INTO adjustments(id,order_id,reference,reason,delta_centavos,requested_by,created_at)
+                  VALUES (?,?,?,?,?,?,?)""", (key, order, reference, reason, delta, actor, time.time()))
+    return dict(db.execute("SELECT * FROM adjustments WHERE id=?", (key,)).fetchone())
+
+
+def approve_adjustment(db, actor, key):
+    row = db.execute("SELECT * FROM adjustments WHERE id=?", (key,)).fetchone()
+    if not row:
+        raise LookupError("Adjustment not found")
+    if row["requested_by"] == actor:
+        raise PermissionError("A second Finance officer must approve the correction")
+    db.execute("UPDATE adjustments SET approved_by=?,approved_at=? WHERE id=? AND approved_by IS NULL",
+               (actor, time.time(), key))
+    return dict(db.execute("SELECT * FROM adjustments WHERE id=?", (key,)).fetchone())

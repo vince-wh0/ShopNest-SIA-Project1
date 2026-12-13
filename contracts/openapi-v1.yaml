@@ -8,9 +8,47 @@ info:
 servers:
   - url: http://127.0.0.1:8080
     description: Local POC Server
+security:
+  - fixtureAccount: []
+components:
+  securitySchemes:
+    fixtureAccount:
+      type: http
+      scheme: bearer
+      description: Fictional role-bound token for the classroom application only.
+    fixtureSignature:
+      type: apiKey
+      in: header
+      name: X-ShopNest-Fixture-Signature
+      description: Hex HMAC-SHA256 of the original body using the local fixture secret.
+  schemas:
+    Checkout:
+      type: object
+      required: [orderId, reservationId, sku, quantity, amountCentavos, currency, expiresAt, checkoutUrl, commissionVersion]
+      properties:
+        orderId: {type: string}
+        reservationId: {type: string}
+        sku: {type: string}
+        quantity: {type: integer}
+        amountCentavos: {type: integer}
+        currency: {const: PHP}
+        expiresAt: {type: number, description: Unix seconds}
+        checkoutUrl: {type: string, format: uri-reference}
+        commissionVersion: {type: string}
+    PaymentFixture:
+      type: object
+      required: [type, eventId, paymentId, orderId, amountCentavos, currency]
+      properties:
+        type: {const: payment.paid}
+        eventId: {type: string, minLength: 1, maxLength: 128}
+        paymentId: {type: string, minLength: 1, maxLength: 128}
+        orderId: {type: string, minLength: 1, maxLength: 128}
+        currency: {type: string, minLength: 1, maxLength: 128}
+        amountCentavos: {type: integer, minimum: 1}
 paths:
   /v1/catalog:
     get:
+      security: []
       summary: List active marketplace SKUs and available stock
       responses:
         "200":
@@ -30,6 +68,10 @@ paths:
         "403":
           description: Cross-seller modification blocked (BR-03)
   /v1/orders:
+    get:
+      summary: Order history scoped to the fixture account
+      responses:
+        "200": {description: Orders with payment and shipment projections}
     post:
       summary: Create an order and atomically reserve stock (BR-01)
       parameters:
@@ -57,6 +99,9 @@ paths:
       responses:
         "201":
           description: Order created and stock reserved
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Checkout"}
         "200":
           description: Idempotent replay returning original order
         "409":
@@ -91,16 +136,17 @@ paths:
           description: Order not yet confirmed/paid (BR-02)
   /v1/webhooks/paymongo:
     post:
-      summary: Receive HMAC-SHA256 signed PayMongo payment callback
-      parameters:
-        - name: Paymongo-Signature
-          in: header
-          required: true
-          schema:
-            type: string
+      summary: Record a signed local payment fixture
+      security:
+        - fixtureSignature: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PaymentFixture"}
       responses:
         "200":
-          description: Event recorded (VERIFIED or PAYMENT_REVIEW)
+          description: Event recorded (VERIFIED, PAYMENT_REVIEW or DUPLICATE)
         "401":
           description: Invalid webhook signature rejected before intake
   /v1/finance/settlements:
@@ -123,3 +169,78 @@ paths:
           description: Settlement disbursed with provider reference
         "403":
           description: Dual-approval violation (requester cannot self-approve)
+
+  /v1/webhooks/carrier:
+    post:
+      summary: Advance a shipment using a signed carrier fixture and increasing sequence
+      security: [{fixtureSignature: []}]
+      responses:
+        "200": {description: Accepted or ignored as stale}
+        "401": {description: Invalid fixture signature}
+  /v1/orders/{orderId}/disputes:
+    post:
+      summary: Report an issue with a buyer-owned order
+      parameters:
+        - {name: orderId, in: path, required: true, schema: {type: string}}
+      responses:
+        "201": {description: Created Operations case}
+        "409": {description: Dispute already recorded}
+  /v1/payments/simulate-checkout:
+    post:
+      summary: Simulate payment for the buyer's active hold
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [orderId]
+              properties:
+                orderId: {type: string}
+                mode: {enum: [EXACT, WRONG_AMOUNT, EXPIRE_FIRST]}
+      responses:
+        "200": {description: Payment accepted or sent to review}
+        "409": {description: Checkout closed}
+  /v1/ops/overview:
+    get:
+      summary: Retrieve the Operations queue, trace, recent events and notifications
+      responses:
+        "200": {description: Operations overview}
+  /v1/ops/exceptions/{id}/resolve:
+    post:
+      summary: Close a case with an Operations note
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      responses:
+        "200": {description: Resolution recorded}
+  /v1/finance/ledger:
+    get:
+      summary: Reconcile corrected balances, original payment references and settlements
+      responses:
+        "200": {description: Finance records}
+  /v1/finance/adjustments:
+    post:
+      summary: Request a change to the seller share before batching (opposite effect on commission)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [orderId, reference, reason, deltaCentavos]
+              properties:
+                orderId: {type: string}
+                reference: {type: string}
+                reason: {type: string}
+                deltaCentavos: {type: integer}
+      responses:
+        "201": {description: Recorded or replayed correction}
+        "400": {description: Invalid split, duplicate reference conflict or batched order}
+  /v1/finance/adjustments/{id}/approve:
+    post:
+      summary: Apply a correction as a different Finance user
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      responses:
+        "200": {description: Approved correction}
+        "403": {description: Self-approval blocked}

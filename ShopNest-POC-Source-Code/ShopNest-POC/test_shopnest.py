@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
 import math
+import re
 from pathlib import Path
 import tempfile
 from threading import Barrier, Thread
@@ -29,18 +30,20 @@ class CheckoutIntegrationTests(unittest.TestCase):
         self.addCleanup(self.worker.join)
         self.addCleanup(self.server.shutdown)
 
-    def request(self, path, data=None, *, buyer=None, key=None, sign=False, valid=True):
+    def request(self, path, data=None, *, buyer=None, key=None, sign=False, valid=True, token=None, method=None):
         raw = json.dumps(data).encode() if data is not None else None
         headers = {}
         if buyer:
             headers["Authorization"] = f"Bearer fixture-buyer-{buyer}"
+        if token:
+            headers["Authorization"] = f"Bearer fixture-{token}"
         if key:
             headers["Idempotency-Key"] = key
         if sign:
             headers["X-ShopNest-Fixture-Signature"] = sign_fixture(FIXTURE_SECRET, raw) if valid else "invalid-fixture"
         if raw:
             headers["Content-Type"] = "application/json"
-        request = Request(f"http://127.0.0.1:{self.server.server_port}{path}", data=raw, headers=headers)
+        request = Request(f"http://127.0.0.1:{self.server.server_port}{path}", data=raw, headers=headers, method=method)
         try:
             with urlopen(request, timeout=5) as response:
                 return response.status, json.load(response)
@@ -156,9 +159,154 @@ class CheckoutIntegrationTests(unittest.TestCase):
         self.assertEqual(self.query("SELECT gross, commission, seller_payable FROM ledger"),
                          [(100000, 10000, 90000)])
 
+    def test_portal_access_and_ownership(self):
+        order = self.new_order()
+        self.assertEqual(self.request("/v1/orders")[0], 401)
+        self.assertEqual(self.request("/v1/finance/ledger", buyer="alex")[0], 403)
+        self.assertEqual(self.request("/v1/ops/overview", token="seller-kape")[0], 403)
+        self.assertEqual(self.request("/v1/fault-lab/drain", {}, buyer="alex")[0], 403)
+        self.assertEqual(self.request("/v1/orders", buyer="sam")[1]["orders"], [])
+        path = f"/v1/orders/{order}"
+        self.assertEqual(self.request(path, token="seller-habi")[0], 404)
+        self.assertEqual(self.request(path, token="seller-kape")[0], 200)
+        simulate = "/v1/payments/simulate-checkout"
+        self.assertEqual(self.request(simulate, {"orderId": order}, buyer="sam")[0], 404)
+        dispatch = path + "/dispatch"
+        body = {"status": "SHIPPED"}
+        self.assertEqual(self.request(dispatch, body, token="seller-kape")[0], 409)
+        self.pay(order)
+        self.assertEqual(self.request(dispatch, body, token="seller-habi")[0], 404)
+        self.assertEqual(self.request(dispatch, body, buyer="alex")[0], 403)
+        self.assertEqual(self.request(dispatch, body, token="seller-kape")[0], 200)
+
+    def test_simulator_does_not_release_stock_twice(self):
+        order = self.new_order()
+        body = {"orderId": order, "mode": "EXPIRE_FIRST"}
+        path = "/v1/payments/simulate-checkout"
+        self.assertEqual(self.request(path, body, buyer="alex")[1]["result"], "PAYMENT_REVIEW")
+        self.assertEqual(self.request(path, body, buyer="alex")[0], 409)
+        self.assertEqual(self.query("SELECT available FROM inventory WHERE sku='SN-001'"), [(1,)])
+        self.assertEqual(self.query("SELECT count(*) FROM exceptions"), [(1,)])
+
+    def test_payment_review_and_distinct_attempts(self):
+        order = self.new_order()
+        self.pay(order, amount=99000)
+        self.assertEqual(self.request("/v1/orders", buyer="alex")[1]["orders"][0]["paymentResult"], "PAYMENT_REVIEW")
+        self.assertEqual(self.request("/v1/payments/simulate-checkout", {"orderId": order}, buyer="alex")[0], 409)
+        self.pay(order, "evt-2", "pay-2")
+        items = self.request("/v1/orders", buyer="alex")[1]["orders"]
+        self.assertEqual([(i["paymentResult"], i["paymentId"]) for i in items], [("VERIFIED", "pay-2")])
+        self.assertEqual(len(self.request("/v1/ops/overview", token="ops-1")[1]["exceptions"]), 1)
+
+    def test_frozen_price_and_dual_approval(self):
+        status, order = self.checkout()
+        self.assertIn(order["orderId"], order["checkoutUrl"])
+        self.assertEqual(self.request("/v1/orders", {"sku": "SN-001", "quantity": 2}, buyer="alex", key="checkout-1")[0], 409)
+        path = "/v1/seller/listings/SN-001"
+        patch = {"unitCentavos": 121000}
+        self.assertEqual(self.request(path, patch, token="seller-habi", method="PATCH")[0], 403)
+        self.assertEqual(self.request(path, patch, token="seller-kape", method="PATCH")[0], 200)
+        self.assertEqual(self.pay(order["orderId"])[1]["result"], "VERIFIED")
+        path = "/v1/finance/settlements"
+        body = {"sellerId": "seller-kape"}
+        status, batch = self.request(path, body, token="fin-1")
+        self.assertEqual((status, batch["totalCentavos"]), (201, 90000))
+        self.assertEqual(self.request(path, body, token="fin-1")[0], 400)
+        approve = f"{path}/{batch['id']}/approve"
+        self.assertEqual(self.request(approve, {}, token="fin-1")[0], 403)
+        receipt = self.request(approve, {}, token="fin-2")
+        self.assertTrue(receipt[1]["providerRef"])
+        self.assertEqual(self.request(approve, {}, token="fin-2"), receipt)
+        self.assertEqual(self.request("/v1/orders", token="seller-kape")[1]["orders"][0]["payoutStatus"], "DISBURSED")
+
+    def test_fault_lab_preserves_notification(self):
+        order = self.new_order()
+        self.request("/v1/fault-lab/broker-toggle", {"down": True}, token="ops-1")
+        self.pay(order)
+        self.assertEqual(self.app.drain(), 0)
+        self.request("/v1/fault-lab/sink-toggle", {"down": True}, token="ops-1")
+        self.request("/v1/fault-lab/broker-toggle", {"down": False}, token="ops-1")
+        self.assertEqual(self.query("SELECT count(*) FROM notifications"), [(0,)])
+        self.request("/v1/fault-lab/sink-toggle", {"down": False}, token="ops-1")
+        self.assertEqual(self.query("SELECT count(*) FROM notifications"), [(1,)])
+        payload = json.loads(self.query("SELECT payload FROM outbox WHERE kind='PaymentVerified.v1'")[0][0])
+        self.assertEqual(payload["data"]["amountMinor"], 100000)
+        self.assertEqual(payload["correlationId"], order)
+
+    def test_adjustment_approval_preserves_ledger(self):
+        order = self.new_order()
+        self.pay(order)
+        path = "/v1/finance/adjustments"
+        body = {"orderId": order, "deltaCentavos": 1000, "reason": "Fee correction", "reference": "REV-A"}
+        self.assertEqual(self.request(path, body, buyer="alex")[0], 403)
+        status, review = self.request(path, body, token="fin-1")
+        self.assertEqual(status, 201)
+        self.assertEqual(self.request(path, body, token="fin-1")[1]["id"], review["id"])
+        batch = "/v1/finance/settlements"
+        self.assertEqual(self.request(batch, {"sellerId":"seller-kape"}, token="fin-1")[0], 400)
+        approve = path + "/" + review["id"] + "/approve"
+        self.assertEqual(self.request(approve, {}, token="fin-1")[0], 403)
+        self.assertEqual(self.request(approve, {}, token="fin-2")[0], 200)
+        self.assertEqual(self.request(approve, {}, token="fin-2")[0], 200)
+        self.assertEqual(self.query("SELECT gross,commission,seller_payable FROM ledger"), [(100000,10000,90000)])
+        self.assertEqual(self.request(batch, {"sellerId":"seller-kape"}, token="fin-1")[1]["totalCentavos"], 91000)
+        self.assertEqual(self.request(path, {**body, "reference":"REV-B"}, token="fin-1")[0], 400)
+
+    def test_dispute_and_review_are_scoped(self):
+        order = self.new_order()
+        path = f"/v1/orders/{order}/disputes"
+        self.assertEqual(self.request(path, {"reason":"Wrong product"}, buyer="sam")[0], 404)
+        status, case = self.request(path, {"reason":"Wrong product"}, buyer="alex")
+        self.assertEqual(status, 201)
+        resolve = "/v1/ops/exceptions/" + case["id"] + "/resolve"
+        self.assertEqual(self.request(resolve, {"note":"Contacted seller"}, token="fin-1")[0], 403)
+        self.assertEqual(self.request(resolve, {"note":"Contacted seller"}, token="ops-1")[0], 200)
+        self.assertEqual(self.read_order(order)[1]["dispute"], "RESOLVED")
+        self.assertEqual(self.read_order(order)[1]["status"], "PENDING_PAYMENT")
+
+    def test_stale_stock_and_currency_mismatch(self):
+        order = self.new_order()
+        status, _ = self.request("/v1/seller/listings/SN-001",
+                                 {"available": 1, "expectedAvailable": 1, "unitCentavos": 500},
+                                 token="seller-kape", method="PATCH")
+        self.assertEqual(status, 400)
+        self.assertEqual(self.query("SELECT available FROM inventory WHERE sku='SN-001'"), [(0,)])
+        event = {"type":"payment.paid", "orderId":order, "paymentId":"provider-01",
+                 "eventId":"event-01", "amountCentavos":100000, "currency":"USD"}
+        self.assertEqual(self.request("/v1/webhooks/paymongo", event, sign=True)[1]["result"], "PAYMENT_REVIEW")
+        self.assertEqual(self.query("SELECT count(*) FROM ledger"), [(0,)])
+        self.assertEqual(self.read_order(order)[1]["paymentResult"], "PAYMENT_REVIEW")
+
+    def test_paid_reservation_cannot_be_expired_by_simulator(self):
+        order = self.new_order()
+        self.assertEqual(self.request("/v1/payments/simulate-checkout",
+                                     {"orderId":order, "mode":"EXACT"}, buyer="alex")[1]["result"], "VERIFIED")
+        self.assertEqual(self.request("/v1/payments/simulate-checkout",
+                                     {"orderId":order, "mode":"EXPIRE_FIRST"}, buyer="alex")[0], 409)
+        self.assertEqual(self.read_order(order)[1]["status"], "CONFIRMED")
+        self.assertEqual(self.query("SELECT available FROM inventory WHERE sku='SN-001'"), [(0,)])
+        self.assertEqual(self.request("/v1/orders", token="seller-habi")[1]["orders"], [])
+
     def test_web_checkout_and_tracking(self):
         base = f"http://127.0.0.1:{self.server.server_port}"
-        for path, text in [("/", b"Reserve item"), ("/app.js", b"/v1/demo/actions"), ("/app.css", b".timeline")]:
+        with urlopen(base + "/", timeout=3) as response:
+            html = response.read().decode()
+        self.assertIn('id="root"', html)
+        self.assertIn('Reload ShopNest', html)
+        catalog = self.request("/v1/catalog")[1]["items"]
+        self.assertEqual(len(catalog), 6)
+        for item in catalog:
+            self.assertTrue(item["imageUrl"].startswith("/products/"))
+            with urlopen(base + item["imageUrl"], timeout=3) as image:
+                self.assertEqual(image.headers.get_content_type(), "image/jpeg")
+        assets = re.findall(r'(?:src|href)="(/assets/[^"]+\.(?:js|css))"', html)
+        self.assertTrue(any(path.endswith(".js") for path in assets))
+        for asset in assets:
+            with urlopen(base + asset, timeout=3) as response:
+                if asset.endswith(".js"):
+                    self.assertIn(response.headers.get_content_type(), ("text/javascript", "application/javascript"))
+                self.assertTrue(response.read())
+        for path, text in [("/app.js", b"/v1/demo/actions"), ("/app.css", b".timeline")]:
             with urlopen(base + path, timeout=3) as response:
                 self.assertIn(text, response.read())
         self.assertEqual(self.request("/v1/demo/catalog")[1]["available"], 1)

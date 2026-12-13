@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS orders (
     sku TEXT NOT NULL REFERENCES inventory(sku),
     quantity INTEGER NOT NULL CHECK(quantity > 0),
     amount INTEGER NOT NULL CHECK(amount > 0),
+    commission_version TEXT NOT NULL DEFAULT 'PH-10-v1',
     expires_at REAL NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('PENDING_PAYMENT','EXPIRED','CONFIRMED')),
     shipment_status TEXT DEFAULT NULL,
@@ -67,6 +68,7 @@ CREATE TABLE IF NOT EXISTS outbox (
     event_key TEXT NOT NULL UNIQUE,
     kind TEXT NOT NULL CHECK(kind IN ('PaymentVerified.v1','OrderConfirmed.v1','ShipmentStatusUpdated.v1')),
     order_id TEXT NOT NULL REFERENCES orders(id),
+    payload TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
     delivered INTEGER NOT NULL DEFAULT 0 CHECK(delivered IN (0,1))
 );
@@ -98,3 +100,34 @@ CREATE TABLE IF NOT EXISTS settlements (
     provider_ref TEXT DEFAULT NULL,
     created_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS lab (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    broker_down INTEGER NOT NULL DEFAULT 0,
+    sink_failing INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO lab(id) VALUES (1) ON CONFLICT DO NOTHING;
+CREATE UNIQUE INDEX IF NOT EXISTS payout_reference ON settlements(provider_ref);
+CREATE UNIQUE INDEX IF NOT EXISTS accepted_payment ON payment_events(order_id) WHERE result='VERIFIED';
+CREATE INDEX IF NOT EXISTS active_holds ON orders(status,expires_at);
+
+CREATE TABLE IF NOT EXISTS adjustments (
+    id TEXT PRIMARY KEY,
+    order_id TEXT NOT NULL REFERENCES ledger(order_id),
+    reference TEXT NOT NULL UNIQUE,
+    reason TEXT NOT NULL,
+    delta_centavos INTEGER NOT NULL CHECK(delta_centavos != 0),
+    requested_by TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    approved_by TEXT CHECK(approved_by != requested_by),
+    approved_at REAL
+);
+CREATE INDEX IF NOT EXISTS adjustments_order ON adjustments(order_id);
+CREATE VIEW IF NOT EXISTS balances AS
+SELECT l.order_id,l.payment_id,l.gross,l.settlement_id,
+       l.commission - COALESCE(a.delta,0) AS commission,
+       l.seller_payable + COALESCE(a.delta,0) AS seller_payable
+FROM ledger l LEFT JOIN (
+    SELECT order_id, SUM(delta_centavos) AS delta FROM adjustments
+    WHERE approved_by IS NOT NULL GROUP BY order_id
+) a ON l.order_id=a.order_id;
